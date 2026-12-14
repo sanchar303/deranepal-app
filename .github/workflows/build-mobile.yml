@@ -34,6 +34,7 @@ jobs:
         shell: bash
         run: |
           npm install --no-audit --no-fund
+          npm test
           if [[ -f native-config/android/google-services.json ]]; then
             echo "VITE_PUSH_ANDROID_CONFIGURED=true" >> "$GITHUB_ENV"
           else
@@ -79,7 +80,7 @@ jobs:
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
-          name: DeraNepal-Android-v1.2.2-debug
+          name: DeraNepal-Android-v1.2.5-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 21
@@ -111,6 +112,7 @@ jobs:
         shell: bash
         run: |
           npm install --no-audit --no-fund
+          npm test
           if [[ -f native-config/ios/GoogleService-Info.plist ]]; then
             echo "VITE_PUSH_IOS_CONFIGURED=true" >> "$GITHUB_ENV"
           else
@@ -148,7 +150,7 @@ jobs:
       - name: Upload unsigned iOS app bundle
         uses: actions/upload-artifact@v4
         with:
-          name: DeraNepal-iOS-v1.2.2-unsigned-app
+          name: DeraNepal-iOS-v1.2.5-unsigned-app
           path: DeraNepal-iOS-Unsigned-App.zip
           if-no-files-found: error
           retention-days: 21
