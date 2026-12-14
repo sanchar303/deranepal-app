@@ -1186,7 +1186,22 @@ async function handleAction(button) {
 }
 
 /* -------------------- Event wiring -------------------- */
+function bindHapticFeedback() {
+  // Android Chrome/WebView supports the Vibration API on devices that allow haptics.
+  // Unsupported browsers (including iOS browsers) simply keep the visual press feedback.
+  if (typeof navigator.vibrate !== "function") return;
+
+  document.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "mouse" || event.button !== 0) return;
+    const origin = event.target instanceof Element ? event.target : event.target?.parentElement;
+    const target = origin?.closest("button, a[href], [role=\"button\"], select, input[type=\"checkbox\"]");
+    if (!target || target.disabled || target.getAttribute("aria-disabled") === "true") return;
+    try { navigator.vibrate(8); } catch (_) { /* Haptics are an optional enhancement. */ }
+  }, { capture: true, passive: true });
+}
+
 function bindEvents() {
+  bindHapticFeedback();
   document.querySelectorAll("[data-auth-mode]").forEach((button) => button.addEventListener("click", () => setAuthMode(button.dataset.authMode)));
   $("authForm").addEventListener("submit", handleAuthSubmit);
   document.querySelectorAll("[data-toggle-password]").forEach((button) => button.addEventListener("click", () => {

@@ -7,5 +7,10 @@
   },
   "ios": {
     "contentInset": "always"
+  },
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "native"
+    }
   }
 }
