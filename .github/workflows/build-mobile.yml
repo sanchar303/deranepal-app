@@ -79,14 +79,14 @@ jobs:
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
-          name: DeraNepal-Android-v1.2.1-debug
+          name: DeraNepal-Android-v1.2.2-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 21
 
   build-ios:
     name: iOS device build (unsigned app bundle)
-    runs-on: macos-latest
+    runs-on: xcode-27
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -96,8 +96,16 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Show Xcode version
-        run: xcodebuild -version
+      - name: Verify Xcode 27 toolchain
+        shell: bash
+        run: |
+          xcodebuild -version
+          XCODE_VERSION="$(xcodebuild -version | awk '/^Xcode / {print $2; exit}')"
+          XCODE_MAJOR="${XCODE_VERSION%%.*}"
+          if [[ -z "$XCODE_MAJOR" || "$XCODE_MAJOR" -lt 27 ]]; then
+            echo "::error::Capacitor 9 requires Xcode 27 or newer; found ${XCODE_VERSION:-unknown}."
+            exit 1
+          fi
 
       - name: Install dependencies and build local app bundle
         shell: bash
@@ -111,14 +119,22 @@ jobs:
           fi
           echo "VITE_PUSH_ANDROID_CONFIGURED=false" >> "$GITHUB_ENV"
           npm run build
-          npx cap add ios
-          bash native-scripts/configure-ios.sh
+          npx cap add ios --packagemanager SPM
           npx cap sync ios
+          bash native-scripts/configure-ios.sh
+
+      - name: Verify Capacitor 9 iOS project and resolve Swift packages
+        shell: bash
+        run: |
+          PROJECT="ios/App/App.xcodeproj"
+          test -d "$PROJECT" || { echo "Missing generated Xcode project: $PROJECT"; find ios -maxdepth 4 -print; exit 1; }
+          test -f ios/App/CapApp-SPM/Package.swift || { echo "Capacitor 9 Swift Package manifest was not generated."; find ios/App -maxdepth 4 -name 'Package.swift' -print; exit 1; }
+          xcodebuild -resolvePackageDependencies -project "$PROJECT" -scheme App
 
       - name: Compile unsigned iOS application
         shell: bash
         run: |
-          xcodebuild -workspace ios/App/App.xcworkspace \
+          xcodebuild -project ios/App/App.xcodeproj \
             -scheme App \
             -configuration Release \
             -sdk iphoneos \
@@ -132,7 +148,7 @@ jobs:
       - name: Upload unsigned iOS app bundle
         uses: actions/upload-artifact@v4
         with:
-          name: DeraNepal-iOS-v1.2.1-unsigned-app
+          name: DeraNepal-iOS-v1.2.2-unsigned-app
           path: DeraNepal-iOS-Unsigned-App.zip
           if-no-files-found: error
           retention-days: 21
