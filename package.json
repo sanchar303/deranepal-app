@@ -1,7 +1,7 @@
 {
   "name": "deranepal",
-  "version": "1.1.1",
-  "description": "Dera Nepal rental marketplace for rooms, flatmates, flats and homes across Nepal",
+  "version": "1.1.2",
+  "description": "Dera Nepal rental marketplace with polished mobile interactions and in-app notifications",
   "private": true,
   "engines": {
     "node": ">=24"

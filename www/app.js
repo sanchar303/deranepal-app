@@ -24,6 +24,10 @@ const state = {
   listings: [],
   requests: [],
   users: [],
+  notifications: [],
+  notificationsHydrated: false,
+  initialLoadComplete: false,
+  dataLoadError: false,
   activeType: "ALL",
   activeView: "explore",
   hostTab: "mylistings",
@@ -85,11 +89,159 @@ function normalisePhone(value) {
 
 function showToast(message, isError = false) {
   const toast = $("toast");
-  toast.textContent = message;
-  toast.classList.toggle("error", isError);
+  const icon = $("toastIcon");
+  const messageNode = $("toastMessage");
+  messageNode.textContent = String(message || "");
+  toast.classList.toggle("error", Boolean(isError));
+  toast.classList.toggle("success", !isError);
+  toast.setAttribute("role", isError ? "alert" : "status");
+  toast.setAttribute("aria-live", isError ? "assertive" : "polite");
+  icon.textContent = isError ? "!" : "✓";
+  toast.classList.remove("visible");
+  // Restart the progress animation when a new message replaces the current one.
+  void toast.offsetWidth;
   toast.classList.add("visible");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toast.classList.remove("visible"), 3000);
+  toastTimer = setTimeout(() => toast.classList.remove("visible"), 3600);
+}
+
+function skeletonCards(kind = "listing", count = 3) {
+  return Array.from({ length: count }, () => kind === "request"
+    ? `<article class="skeleton-card skeleton-request" aria-hidden="true"><span class="skeleton-line short"></span><span class="skeleton-line medium"></span><span class="skeleton-line"></span><span class="skeleton-line long"></span><span class="skeleton-line button-line"></span></article>`
+    : `<article class="skeleton-card skeleton-listing" aria-hidden="true"><span class="skeleton-line chip-line"></span><span class="skeleton-line title-line"></span><span class="skeleton-line medium"></span><div class="skeleton-pills"><i></i><i></i><i></i></div><span class="skeleton-line price-line"></span><span class="skeleton-line button-line"></span></article>`
+  ).join("");
+}
+
+function renderInitialSkeletons() {
+  $("listingCountTitle").textContent = "Finding available spaces";
+  $("listingCount").textContent = "Loading…";
+  $("listingsContainer").innerHTML = skeletonCards("listing", 6);
+  $("myRequestsContainer").innerHTML = skeletonCards("request", 3);
+  $("hostListingsContainer").innerHTML = skeletonCards("listing", 3);
+  $("hostIncomingContainer").innerHTML = skeletonCards("request", 2);
+  $("hostSummary").innerHTML = `<div class="skeleton-stat"></div><div class="skeleton-stat"></div><div class="skeleton-stat"></div>`;
+  if (isAdmin()) {
+    $("adminListingsContainer").innerHTML = skeletonCards("listing", 3);
+    $("adminRequestsContainer").innerHTML = skeletonCards("request", 3);
+    $("adminUsersContainer").innerHTML = `<div class="skeleton-table-row"></div><div class="skeleton-table-row"></div><div class="skeleton-table-row"></div>`;
+  }
+}
+
+function loadErrorState() {
+  return emptyStateHtml("We couldn't load your Dera data", "Check your internet connection and try again. Your account and rental records have not been changed.", "Try again", "refresh-data", "↻");
+}
+
+function notificationTime(timestamp) {
+  const date = new Date(Number(timestamp || Date.now()));
+  const today = new Date();
+  const sameDay = date.toDateString() === today.toDateString();
+  return sameDay
+    ? `Today · ${date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+    : date.toLocaleDateString([], { day: "numeric", month: "short" });
+}
+
+function renderNotifications() {
+  const list = $("notificationsList");
+  const badge = $("notificationBadge");
+  if (!list || !badge) return;
+  const unread = state.notifications.filter((item) => !item.read).length;
+  badge.textContent = unread > 9 ? "9+" : String(unread);
+  $("notificationsButton").setAttribute("aria-label", unread ? `${unread} unread notifications` : "Notifications");
+  badge.classList.toggle("hidden", unread === 0);
+  $("notificationSummary").textContent = unread
+    ? `${unread} unread update${unread === 1 ? "" : "s"}`
+    : "You're all caught up";
+  $("btnMarkNotificationsRead").disabled = unread === 0;
+  list.innerHTML = state.notifications.length
+    ? state.notifications.map((item) => `
+      <button type="button" class="notification-item ${item.read ? "is-read" : "is-unread"}" data-action="open-notification" data-id="${escapeHtml(item.id)}">
+        <span class="notification-item-mark ${escapeHtml(item.kind || "general")}" aria-hidden="true">${item.kind === "message" ? "✉" : item.kind === "request" ? "⌂" : "•"}</span>
+        <span class="notification-item-copy"><strong>${escapeHtml(item.title || "Dera Nepal update")}</strong><span>${escapeHtml(item.message || "You have a new update.")}</span><small>${notificationTime(item.createdAt)}</small></span>
+        ${item.read ? "" : `<span class="notification-unread-dot" aria-label="Unread"></span>`}
+      </button>`).join("")
+    : `<div class="notification-empty"><span class="notification-empty-icon" aria-hidden="true">✓</span><strong>You're all caught up</strong><p>Important rental updates will appear here.</p></div>`;
+}
+
+async function loadNotifications() {
+  if (!currentUid()) return;
+  try {
+    const raw = await rtdbGet(`notifications/${currentUid()}`);
+    const next = Object.values(raw || {}).filter(Boolean)
+      .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0)).slice(0, 60);
+    const knownIds = new Set(state.notifications.map((item) => item.id));
+    const fresh = state.notificationsHydrated ? next.find((item) => !item.read && !knownIds.has(item.id)) : null;
+    state.notifications = next;
+    if (fresh && !document.hidden) showToast(fresh.title || "You have a new Dera Nepal notification.");
+    state.notificationsHydrated = true;
+  } catch (error) {
+    // Keep the last known inbox visible during a temporary notification-read failure.
+    console.warn("Dera Nepal notifications:", error);
+  }
+  renderNotifications();
+}
+
+async function createNotification(uid, details) {
+  if (!uid || uid === currentUid()) return;
+  const notification = {
+    id: randomId("ntf"),
+    title: String(details.title || "Dera Nepal update").slice(0, 90),
+    message: String(details.message || "You have a new update.").slice(0, 220),
+    kind: details.kind || "general",
+    view: details.view || "activity",
+    entityType: details.entityType || "request",
+    entityId: details.entityId || "",
+    createdAt: Date.now(),
+    read: false
+  };
+  try {
+    await rtdbPut(`notifications/${uid}/${notification.id}`, notification);
+  } catch (error) {
+    // Notification delivery must never block the underlying rental action.
+    console.warn("Could not save notification:", error);
+  }
+}
+
+function closeNotificationPanel() {
+  const panel = $("notificationPanel");
+  if (!panel) return;
+  panel.classList.add("hidden");
+  $("notificationsButton").setAttribute("aria-expanded", "false");
+}
+
+async function markNotificationRead(notificationId) {
+  const item = state.notifications.find((notification) => notification.id === notificationId);
+  if (!item || item.read) return;
+  item.read = true;
+  renderNotifications();
+  try { await rtdbPatch(`notifications/${currentUid()}/${notificationId}`, { read: true }); }
+  catch (error) { console.warn("Could not mark notification as read:", error); }
+}
+
+async function markAllNotificationsRead() {
+  const unread = state.notifications.filter((item) => !item.read);
+  if (!unread.length) return;
+  unread.forEach((item) => { item.read = true; });
+  renderNotifications();
+  try {
+    await Promise.all(unread.map((item) => rtdbPatch(`notifications/${currentUid()}/${item.id}`, { read: true })));
+  } catch (error) {
+    showToast("Some read states could not sync. Try again.", true);
+  }
+}
+
+async function openNotification(notificationId) {
+  const item = state.notifications.find((notification) => notification.id === notificationId);
+  if (!item) return;
+  await markNotificationRead(notificationId);
+  closeNotificationPanel();
+  const view = ["explore", "activity", "host", "admin"].includes(item.view) ? item.view : "activity";
+  navigateTo(view);
+  if (item.entityType === "request" && item.entityId) {
+    const request = state.requests.find((entry) => entry.id === item.entityId);
+    if (request) openWorkflow(request.id, request.seekerId === currentUid() ? "Seeker" : "Host");
+  } else if (item.entityType === "listing" && item.entityId) {
+    openListingDetails(item.entityId);
+  }
 }
 
 function setSyncStatus(online, label) {
@@ -180,6 +332,10 @@ function clearSession() {
   state.listings = [];
   state.requests = [];
   state.users = [];
+  state.notifications = [];
+  state.notificationsHydrated = false;
+  state.initialLoadComplete = false;
+  state.dataLoadError = false;
 }
 
 /* -------------------- Authentication -------------------- */
@@ -350,6 +506,7 @@ async function enterApp() {
   $("appShell").classList.remove("hidden");
   updateAccountUI();
   document.querySelectorAll(".admin-nav").forEach((node) => node.classList.toggle("hidden", !isAdmin()));
+  if (!state.initialLoadComplete) renderInitialSkeletons();
   await refreshData(false);
   navigateTo("explore");
 }
@@ -379,8 +536,11 @@ async function refreshData(silent = true) {
       return;
     }
     state.currentUser = latestProfile;
+    state.initialLoadComplete = true;
+    state.dataLoadError = false;
     setSyncStatus(true, "Live data");
     updateAccountUI();
+    await loadNotifications();
     renderAll();
     if (state.activeWorkflow && !$("modalWorkflow").classList.contains("hidden")) {
       const active = { ...state.activeWorkflow };
@@ -396,6 +556,10 @@ async function refreshData(silent = true) {
   } catch (error) {
     console.warn("Dera Nepal sync:", error);
     setSyncStatus(false, "Connection issue");
+    if (!state.initialLoadComplete) {
+      state.dataLoadError = true;
+      renderAll();
+    }
     if (!silent) showToast(error.message || "Could not refresh the database.", true);
   } finally {
     state.refreshing = false;
@@ -415,18 +579,28 @@ function updateAccountUI() {
   $("accountEmailInput").value = user.email || "";
   $("accountPhoneInput").value = user.phone || "";
   $("listingContactPreview").textContent = `Your listing will show your name and contact number: ${name} · +977 ${user.phone || ""}`;
+  renderNotifications();
 }
 
 /* -------------------- Navigation -------------------- */
 function navigateTo(view) {
-  if (view === "admin" && !isAdmin()) return;
+  if (!["explore", "activity", "host", "admin"].includes(view) || (view === "admin" && !isAdmin())) return;
   state.activeView = view;
-  document.querySelectorAll(".view").forEach((panel) => panel.classList.toggle("active", panel.id === `view-${view}`));
+  document.querySelectorAll(".view").forEach((panel) => {
+    const active = panel.id === `view-${view}`;
+    panel.classList.toggle("active", active);
+    if (active) {
+      panel.classList.remove("view-entering");
+      void panel.offsetWidth;
+      panel.classList.add("view-entering");
+    }
+  });
   document.querySelectorAll("[data-view]").forEach((button) => button.classList.toggle("active", button.dataset.view === view));
   $("accountMenu").classList.add("hidden");
   $("accountMenuButton").setAttribute("aria-expanded", "false");
+  closeNotificationPanel();
   renderAll();
-  window.scrollTo({ top: 0, behavior: "smooth" });
+  window.scrollTo({ top: 0, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
 }
 
 function setHostTab(tab) {
@@ -482,11 +656,17 @@ function listingCardHtml(item, context = "explore") {
     </article>`;
 }
 
-function emptyStateHtml(title, message, buttonText = "", action = "") {
-  return `<div class="empty-state"><div class="empty-mark">⌂</div><h3>${escapeHtml(title)}</h3><p>${escapeHtml(message)}</p>${buttonText ? `<button class="button button-primary button-small" data-action="${escapeHtml(action)}">${escapeHtml(buttonText)}</button>` : ""}</div>`;
+function emptyStateHtml(title, message, buttonText = "", action = "", icon = "⌂") {
+  return `<div class="empty-state"><div class="empty-illustration" aria-hidden="true"><span class="empty-illustration-halo"></span><span class="empty-mark">${escapeHtml(icon)}</span></div><div class="empty-state-copy"><h3>${escapeHtml(title)}</h3><p>${escapeHtml(message)}</p></div>${buttonText ? `<button class="button button-primary button-small" data-action="${escapeHtml(action)}">${escapeHtml(buttonText)} <span aria-hidden="true">→</span></button>` : ""}</div>`;
 }
 
 function renderExplore() {
+  if (state.dataLoadError && !state.initialLoadComplete) {
+    $("listingCountTitle").textContent = "Unable to load spaces";
+    $("listingCount").textContent = "Offline";
+    $("listingsContainer").innerHTML = loadErrorState();
+    return;
+  }
   const query = $("searchQuery").value.trim().toLowerCase();
   const city = $("cityFilter").value;
   const maxBudget = Number($("budgetFilter").value);
@@ -625,6 +805,11 @@ async function submitRentalRequest(event, listing) {
   try {
     await rtdbPut(`requests/${requestId}`, request);
     state.requests.unshift(request);
+    void createNotification(listing.ownerId, {
+      title: "New rental request",
+      message: `${request.seekerName} sent a request for ${request.listingTitle}.`,
+      kind: "request", view: "host", entityType: "request", entityId: requestId
+    });
     closeModal("modalListingDetail");
     renderAll();
     showToast("Your request has been sent to the host.");
@@ -656,6 +841,10 @@ function requestCardHtml(request, actorRole) {
 }
 
 function renderRequests() {
+  if (state.dataLoadError && !state.initialLoadComplete) {
+    $("myRequestsContainer").innerHTML = loadErrorState();
+    return;
+  }
   const mine = state.requests.filter((request) => request.seekerId === currentUid());
   $("myRequestsCount").textContent = mine.length;
   $("myRequestsContainer").innerHTML = mine.length
@@ -664,6 +853,12 @@ function renderRequests() {
 }
 
 function renderHost() {
+  if (state.dataLoadError && !state.initialLoadComplete) {
+    $("hostSummary").innerHTML = "";
+    $("hostListingsContainer").innerHTML = loadErrorState();
+    $("hostIncomingContainer").innerHTML = loadErrorState();
+    return;
+  }
   const mine = state.listings.filter((listing) => listing.ownerId === currentUid());
   const mineIds = new Set(mine.map((listing) => listing.id));
   const incoming = state.requests.filter((request) => request.listingOwnerId === currentUid() || mineIds.has(request.listingId));
@@ -870,6 +1065,11 @@ async function updateRequestStatus(requestId, status) {
   }];
   try {
     await patchRequest(requestId, { status, messages });
+    void createNotification(request.seekerId, {
+      title: "Rental request updated",
+      message: `The status of ${request.listingTitle || "your request"} is now ${status}.`,
+      kind: "request", view: "activity", entityType: "request", entityId: requestId
+    });
     renderAll();
     openWorkflow(requestId, isAdmin() ? "Admin" : "Host");
     showToast(`Request updated: ${status}.`);
@@ -887,6 +1087,11 @@ async function approveAndRent(requestId) {
       text: "The rental application has been approved and the space has been marked as rented.", createdAt: Date.now()
     }];
     await patchRequest(requestId, { status: "Approved & Rented", messages });
+    void createNotification(request.seekerId, {
+      title: "Your rental application was approved",
+      message: `${request.listingTitle || "Your requested space"} has been approved.`,
+      kind: "request", view: "activity", entityType: "request", entityId: requestId
+    });
     if (listing) {
       await rtdbPatch(`listings/${listing.id}`, { status: "Rented", updatedAt: Date.now() });
       listing.status = "Rented";
@@ -939,6 +1144,13 @@ async function sendWorkflowMessage(requestId) {
       senderId: currentUid(), name: state.currentUser.name, text, createdAt: Date.now()
     }];
     await patchRequest(requestId, { messages });
+    const recipientUid = request.seekerId === currentUid() ? request.listingOwnerId : request.seekerId;
+    void createNotification(recipientUid, {
+      title: "New message about a rental",
+      message: `${state.currentUser.name}: ${text}`,
+      kind: "message", view: request.seekerId === currentUid() ? "host" : "activity",
+      entityType: "request", entityId: requestId
+    });
     openWorkflow(requestId, isAdmin() ? "Admin" : (request.seekerId === currentUid() ? "Seeker" : "Host"));
   } catch (error) { showToast(error.message || "Could not send message.", true); }
 }
@@ -959,6 +1171,12 @@ async function deleteRequest(requestId) {
 /* -------------------- Admin dashboard and member controls -------------------- */
 function renderAdmin() {
   if (!isAdmin()) return;
+  if (state.dataLoadError && !state.initialLoadComplete) {
+    $("adminListingsContainer").innerHTML = loadErrorState();
+    $("adminRequestsContainer").innerHTML = loadErrorState();
+    $("adminUsersContainer").innerHTML = loadErrorState();
+    return;
+  }
   const available = state.listings.filter((listing) => listing.status === "Available").length;
   $("adminStatListings").textContent = state.listings.length;
   $("adminStatRequests").textContent = state.requests.length;
@@ -1182,6 +1400,12 @@ async function handleAction(button) {
     case "clear-filters": clearFilters(); break;
     case "go-explore": navigateTo("explore"); break;
     case "new-listing": openListingForm(); break;
+    case "refresh-data":
+      state.dataLoadError = false;
+      renderInitialSkeletons();
+      await refreshData(false);
+      break;
+    case "open-notification": await openNotification(id); break;
   }
 }
 
@@ -1231,7 +1455,17 @@ function bindEvents() {
   $("btnOpenNewListing").addEventListener("click", () => openListingForm());
   $("formNewListing").addEventListener("submit", submitListingForm);
 
+  $("notificationsButton").addEventListener("click", () => {
+    const willOpen = $("notificationPanel").classList.contains("hidden");
+    $("accountMenu").classList.add("hidden");
+    $("accountMenuButton").setAttribute("aria-expanded", "false");
+    $("notificationPanel").classList.toggle("hidden", !willOpen);
+    $("notificationsButton").setAttribute("aria-expanded", String(willOpen));
+  });
+  $("btnMarkNotificationsRead").addEventListener("click", markAllNotificationsRead);
+
   $("accountMenuButton").addEventListener("click", () => {
+    closeNotificationPanel();
     const willOpen = $("accountMenu").classList.contains("hidden");
     $("accountMenu").classList.toggle("hidden", !willOpen);
     $("accountMenuButton").setAttribute("aria-expanded", String(willOpen));
@@ -1270,10 +1504,11 @@ function bindEvents() {
       $("accountMenu").classList.add("hidden");
       $("accountMenuButton").setAttribute("aria-expanded", "false");
     }
+    if (!event.target.closest(".notification-wrap")) closeNotificationPanel();
   });
 
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") closeAllModals();
+    if (event.key === "Escape") { closeAllModals(); closeNotificationPanel(); }
   });
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && state.currentUser) refreshData(true);

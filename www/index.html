@@ -15,7 +15,11 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true">
+    <span id="toastIcon" class="toast-icon" aria-hidden="true">✓</span>
+    <span id="toastMessage" class="toast-message"></span>
+    <span class="toast-progress" aria-hidden="true"></span>
+  </div>
 
   <!-- Account access -->
   <section id="authScreen" class="auth-screen">
@@ -104,6 +108,19 @@
 
       <div class="topbar-actions">
         <div class="connection-state"><span id="syncDot" class="sync-dot"></span><span id="syncLabel">Connecting</span></div>
+        <div class="notification-wrap">
+          <button id="notificationsButton" class="notification-button" type="button" aria-label="Notifications" aria-expanded="false" aria-controls="notificationPanel">
+            <svg class="notification-bell" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"></path><path d="M10 21h4"></path></svg>
+            <span id="notificationBadge" class="notification-badge hidden">0</span>
+          </button>
+          <section id="notificationPanel" class="notification-panel hidden" aria-label="Notifications">
+            <header class="notification-panel-header">
+              <div><strong>Notifications</strong><small id="notificationSummary">Updates about your rental activity</small></div>
+              <button id="btnMarkNotificationsRead" class="notification-mark-read" type="button">Mark all read</button>
+            </header>
+            <div id="notificationsList" class="notifications-list"></div>
+          </section>
+        </div>
         <div class="account-menu-wrap">
           <button id="accountMenuButton" class="account-button" aria-expanded="false">
             <span id="accountInitial" class="avatar">D</span>
