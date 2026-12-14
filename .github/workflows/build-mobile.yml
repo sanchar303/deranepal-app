@@ -28,6 +28,18 @@ jobs:
         run: |
           npm install
           npx cap add android
+          python - <<'PYCODE'
+          from pathlib import Path
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          content = manifest.read_text()
+          permission = '    <uses-permission android:name="android.permission.VIBRATE" />\n'
+          if "android.permission.VIBRATE" not in content:
+              marker = '<application'
+              if marker not in content:
+                  raise SystemExit("Could not find application element in AndroidManifest.xml")
+              content = content.replace(marker, permission + marker, 1)
+              manifest.write_text(content)
+          PYCODE
           npx cap sync android
 
       - name: Build Debug APK
