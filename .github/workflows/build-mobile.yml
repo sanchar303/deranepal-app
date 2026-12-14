@@ -1,91 +1,138 @@
-name: Build iOS and Android Apps
+name: Build Dera Nepal Mobile Apps
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-android:
-    name: Build Android APK
+    name: Android APK
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Repository
+      - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 24
+      - name: Set up Node.js 24
         uses: actions/setup-node@v4
         with:
           node-version: '24'
 
-      - name: Setup Java 21
+      - name: Set up Java 21
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '21'
 
-      - name: Install Dependencies & Generate Android Project
+      - name: Cache Gradle dependencies
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies and build local app bundle
+        shell: bash
         run: |
-          npm install
+          npm install --no-audit --no-fund
+          if [[ -f native-config/android/google-services.json ]]; then
+            echo "VITE_PUSH_ANDROID_CONFIGURED=true" >> "$GITHUB_ENV"
+          else
+            echo "VITE_PUSH_ANDROID_CONFIGURED=false" >> "$GITHUB_ENV"
+            echo "::warning::Android Firebase client config is not present. The APK will build without FCM registration."
+          fi
+          echo "VITE_PUSH_IOS_CONFIGURED=false" >> "$GITHUB_ENV"
+          npm run build
           npx cap add android
-          python - <<'PYCODE'
+          if [[ -f native-config/android/google-services.json ]]; then
+            python3 - <<'PY'
+          import json
           from pathlib import Path
-          manifest = Path("android/app/src/main/AndroidManifest.xml")
-          content = manifest.read_text()
-          permission = '    <uses-permission android:name="android.permission.VIBRATE" />\n'
-          if "android.permission.VIBRATE" not in content:
-              marker = '<application'
-              if marker not in content:
-                  raise SystemExit("Could not find application element in AndroidManifest.xml")
-              content = content.replace(marker, permission + marker, 1)
-              manifest.write_text(content)
-          PYCODE
+          config = json.loads(Path('native-config/android/google-services.json').read_text(encoding='utf-8'))
+          package_names = [client.get('client_info', {}).get('android_client_info', {}).get('package_name') for client in config.get('client', [])]
+          if 'np.com.deranepal.app' not in package_names:
+              raise SystemExit('google-services.json must include Android package np.com.deranepal.app.')
+          PY
+            install -D native-config/android/google-services.json android/app/google-services.json
+          fi
+          python3 native-scripts/configure-android.py
           npx cap sync android
 
-      - name: Build Debug APK
+      - name: Build Android APK with Maven rate-limit retry
+        working-directory: android
+        shell: bash
         run: |
-          cd android
           chmod +x gradlew
-          ./gradlew assembleDebug
+          for attempt in 1 2 3; do
+            set +e
+            ./gradlew --no-daemon --stacktrace assembleDebug 2>&1 | tee "$RUNNER_TEMP/dera-gradle.log"
+            result=${PIPESTATUS[0]}
+            set -e
+            if [[ "$result" -eq 0 ]]; then exit 0; fi
+            if ! grep -Eqi 'HTTP 429|status code 429|Too Many Requests' "$RUNNER_TEMP/dera-gradle.log"; then
+              exit "$result"
+            fi
+            if [[ "$attempt" -eq 3 ]]; then exit "$result"; fi
+            echo "Maven Central rate limit detected. Retrying after backoff (attempt $attempt/3)."
+            sleep $((attempt * 35))
+          done
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
-          name: DeraNepal-Android-APK
+          name: DeraNepal-Android-v1.2.1-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 21
 
   build-ios:
-    name: Build iOS IPA (Unsigned)
+    name: iOS device build (unsigned app bundle)
     runs-on: macos-latest
     steps:
-      - name: Checkout Repository
+      - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 24
+      - name: Set up Node.js 24
         uses: actions/setup-node@v4
         with:
           node-version: '24'
 
-      - name: Install Dependencies & Generate iOS Project
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install dependencies and build local app bundle
+        shell: bash
         run: |
-          npm install
+          npm install --no-audit --no-fund
+          if [[ -f native-config/ios/GoogleService-Info.plist ]]; then
+            echo "VITE_PUSH_IOS_CONFIGURED=true" >> "$GITHUB_ENV"
+          else
+            echo "VITE_PUSH_IOS_CONFIGURED=false" >> "$GITHUB_ENV"
+            echo "::warning::iOS Firebase client config is not present. The iOS app will build without FCM registration."
+          fi
+          echo "VITE_PUSH_ANDROID_CONFIGURED=false" >> "$GITHUB_ENV"
+          npm run build
           npx cap add ios
+          bash native-scripts/configure-ios.sh
           npx cap sync ios
 
-      - name: Archive Unsigned iOS App
+      - name: Compile unsigned iOS application
+        shell: bash
         run: |
-          cd ios/App
-          if [ -f "App.xcworkspace" ]; then
-            xcodebuild -workspace App.xcworkspace -scheme App -configuration Release -sdk iphoneos -archivePath "$PWD/build/App.xcarchive" archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
-          else
-            xcodebuild -project App.xcodeproj -scheme App -configuration Release -sdk iphoneos -archivePath "$PWD/build/App.xcarchive" archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
-          fi
-          mkdir -p Payload
-          cp -r build/App.xcarchive/Products/Applications/App.app Payload/
-          zip -r ../../DeraNepal-iOS-Unsigned.ipa Payload
+          xcodebuild -workspace ios/App/App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$PWD/build/derived" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          APP_PATH="$PWD/build/derived/Build/Products/Release-iphoneos/App.app"
+          test -d "$APP_PATH"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" DeraNepal-iOS-Unsigned-App.zip
 
-      - name: Upload iOS IPA
+      - name: Upload unsigned iOS app bundle
         uses: actions/upload-artifact@v4
         with:
-          name: DeraNepal-iOS-IPA
-          path: DeraNepal-iOS-Unsigned.ipa
+          name: DeraNepal-iOS-v1.2.1-unsigned-app
+          path: DeraNepal-iOS-Unsigned-App.zip
+          if-no-files-found: error
+          retention-days: 21
