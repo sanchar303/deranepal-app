@@ -9,7 +9,7 @@ import { Share } from "@capacitor/share";
 import { Keyboard } from "@capacitor/keyboard";
 import { APP_CONFIG } from "./app-config.js";
 
-/* Dera Nepal — client application
+/* Dera Nepal 1.2.2 — client application
  * All marketplace records are stored below /dera-nepal in Firebase Realtime Database.
  * This version intentionally does not use Firebase Authentication, as requested.
  */
@@ -392,7 +392,7 @@ async function registerNativePush() {
           platform: Capacitor.getPlatform(),
           deviceKey: registeringDeviceKey,
           updatedAt: Date.now(),
-          appVersion: "1.2.1"
+          appVersion: "1.2.2"
         });
         setSyncStatus(true, "Push enabled");
       } catch (error) {
@@ -1031,12 +1031,16 @@ function updateAccountUI() {
   $("accountPhoneInput").value = user.phone || "";
   $("accountBioInput").value = user.bio || "";
   const photoUrl = user.photo?.url || user.avatarUrl || "";
+  const initial = name.trim().charAt(0).toUpperCase() || "D";
+  $("accountPhotoFrame").dataset.initial = initial;
   if (photoUrl) {
-    $("accountInitial").innerHTML = `<img src="${escapeHtml(photoUrl)}" alt="" />`;
+    $("accountInitial").innerHTML = `<img class="avatar-image" src="${escapeHtml(photoUrl)}" alt="" aria-hidden="true" />`;
     $("accountPhotoPreview").src = photoUrl;
+    $("accountPhotoPreview").hidden = false;
   } else {
-    $("accountInitial").textContent = name.trim().charAt(0).toUpperCase() || "D";
-    $("accountPhotoPreview").src = "";
+    $("accountInitial").textContent = initial;
+    $("accountPhotoPreview").removeAttribute("src");
+    $("accountPhotoPreview").hidden = true;
   }
   $("listingContactPreview").textContent = `Your listing will show your name and contact number: ${name} · +977 ${user.phone || ""}`;
   renderNotifications();
@@ -1111,7 +1115,7 @@ function listingCardHtml(item, context = "explore") {
   const statusLabel = status === "Available" ? "Available" : status;
   const facts = [item.bathKitchen, item.water, item.parking].filter((value) => value && value !== "Not specified").slice(0, 3);
   const photoMarkup = cover
-    ? `<img src="${escapeHtml(cover.thumb || cover.url)}" alt="${escapeHtml(item.title || "Property photograph")}" loading="lazy" />`
+    ? `<img class="listing-cover-image" src="${escapeHtml(cover.thumb || cover.url)}" alt="${escapeHtml(item.title || "Property photograph")}" width="640" height="400" loading="lazy" decoding="async" />`
     : `<div class="listing-photo-placeholder"><span>⌂</span><small>Photographs coming soon</small></div>`;
   return `
     <article class="listing-card">
@@ -1274,7 +1278,7 @@ function openListingDetails(listingId) {
       <div class="detail-price">${npr(item.rent)}<small>per month</small></div>
     </div>
     <div class="detail-action-row"><button class="button button-outline button-small" data-action="share-listing" data-id="${escapeHtml(item.id)}">Share</button><button class="button button-outline button-small" data-action="toggle-favorite" data-id="${escapeHtml(item.id)}">${state.favorites.includes(item.id) ? "♥ Saved" : "♡ Save space"}</button>${item.latitude && item.longitude ? `<button class="button button-outline button-small" data-action="open-map" data-lat="${escapeHtml(item.latitude)}" data-lng="${escapeHtml(item.longitude)}">Open map</button>` : ""}${!isOwner ? `<button class="button button-outline button-small" data-action="report-listing" data-id="${escapeHtml(item.id)}">Report listing</button>` : ""}</div>
-    ${listingImages(item).length ? `<div class="detail-gallery">${listingImages(item).map((photo, index) => `<button type="button" class="detail-gallery-image" data-action="open-image" data-url="${escapeHtml(photo.url)}" aria-label="View photograph ${index + 1}"><img src="${escapeHtml(photo.thumb || photo.url)}" alt="${escapeHtml(item.title || "Property photo")} · photo ${index + 1}" loading="lazy" /></button>`).join("")}</div>` : `<div class="detail-gallery-empty">The host has not added property photographs yet.</div>`}
+    ${listingImages(item).length ? `<div class="detail-gallery">${listingImages(item).map((photo, index) => `<button type="button" class="detail-gallery-image" data-action="open-image" data-url="${escapeHtml(photo.url)}" aria-label="View photograph ${index + 1}"><img class="detail-photo-image" src="${escapeHtml(photo.thumb || photo.url)}" alt="${escapeHtml(item.title || "Property photo")} · photo ${index + 1}" width="480" height="360" loading="lazy" decoding="async" /></button>`).join("")}</div>` : `<div class="detail-gallery-empty">The host has not added property photographs yet.</div>`}
     <div class="detail-facts">
       <div class="detail-fact"><small>Security deposit</small><strong>${npr(item.deposit || 0)}</strong></div>
       <div class="detail-fact"><small>Bathroom / kitchen</small><strong>${escapeHtml(item.bathKitchen || "Not specified")}</strong></div>
@@ -1472,7 +1476,7 @@ function renderListingPhotoPreview() {
   $("photoCountLabel").textContent = `${photos.length} / ${APP_CONFIG.maxListingPhotos}`;
   gallery.innerHTML = ordered.length ? ordered.map((photo, index) => `
     <div class="photo-preview-item ${index === 0 ? "is-cover" : ""}">
-      <img src="${escapeHtml(photo.source === "existing" ? (photo.thumb || photo.url) : photo.previewUrl)}" alt="Property photograph ${index + 1}" />
+      <img class="photo-preview-image" src="${escapeHtml(photo.source === "existing" ? (photo.thumb || photo.url) : photo.previewUrl)}" alt="Property photograph ${index + 1}" width="480" height="360" decoding="async" />
       ${index === 0 ? `<span class="photo-cover-label">Cover photo</span>` : ""}
       <div class="photo-preview-actions">
         <button type="button" data-action="set-photo-cover" data-photo-key="${escapeHtml(photo.key)}" ${index === 0 ? "disabled" : ""}>${index === 0 ? "Cover" : "Make cover"}</button>
@@ -1610,6 +1614,7 @@ async function uploadAvatar(file) {
     });
     state.pendingAvatar = result;
     $("accountPhotoPreview").src = result.url;
+    $("accountPhotoPreview").hidden = false;
     $("avatarUploadProgressTitle").textContent = "Upload complete";
     $("avatarUploadProgressPercent").textContent = "100%";
     $("avatarUploadProgressBar").style.width = "100%";
@@ -1796,7 +1801,7 @@ async function openPublicProfile(uid) {
     $("publicProfileTitle").textContent = profile.name || "Dera member";
     $("publicProfileBody").innerHTML = `
       <div class="public-profile-card">
-        ${avatar ? `<img class="public-profile-avatar" src="${escapeHtml(avatar)}" alt="${escapeHtml(profile.name || "Member")}" />` : `<div class="public-profile-avatar profile-avatar-placeholder">${escapeHtml((profile.name || "D").charAt(0).toUpperCase())}</div>`}
+        ${avatar ? `<img class="public-profile-avatar" src="${escapeHtml(avatar)}" alt="${escapeHtml(profile.name || "Member")}" width="164" height="164" loading="lazy" decoding="async" />` : `<div class="public-profile-avatar profile-avatar-placeholder">${escapeHtml((profile.name || "D").charAt(0).toUpperCase())}</div>`}
         <h3>${escapeHtml(profile.name || "Dera member")}</h3>
         <span class="profile-member-since">Member since ${formatDate(profile.createdAt)}</span>
         ${profile.bio ? `<p>${escapeHtml(profile.bio)}</p>` : `<p>This member hasn't added an introduction yet.</p>`}

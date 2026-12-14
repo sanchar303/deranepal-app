@@ -17,12 +17,12 @@
 
 ## Mobile build
 
-The app uses Capacitor 9. The app identifier and iOS bundle ID are both `np.com.deranepal.app`.
+The app uses Capacitor 9 with Swift Package Manager (SPM). The iOS workflow explicitly creates the SPM project and runs on the Xcode 27 GitHub runner required by Capacitor 9. The app identifier and iOS bundle ID are both `np.com.deranepal.app`.
 
 GitHub Actions builds these artifacts on pushes to `main` / `master` or when manually started from the Actions tab:
 
-- Android: debug APK (`DeraNepal-Android-v1.2.1-debug`).
-- iOS: unsigned iOS `.app` bundle (`DeraNepal-iOS-v1.2.1-unsigned-app`). This is a build artifact for validation; it is not an installable, App Store-signed IPA.
+- Android: debug APK (`DeraNepal-Android-v1.2.2-debug`).
+- iOS: unsigned iOS `.app` bundle (`DeraNepal-iOS-v1.2.2-unsigned-app`). This is a build artifact for validation; it is not an installable, App Store-signed IPA.
 
 The native Android/iOS projects are generated during CI. `native-scripts/` applies the required native configuration every time, so native changes are not lost when the projects are regenerated. Android uses Capacitor 9 SystemBars with CSS safe-area insets to keep content clear of the notification/status bar and gesture navigation area. The Android workflow includes Gradle dependency caching and retries Maven Central HTTP 429 rate-limit failures.
 
@@ -34,7 +34,7 @@ npm run build
 npx cap add android
 npx cap sync android
 # On macOS, for iOS:
-npx cap add ios
+npx cap add ios --packagemanager SPM
 npx cap sync ios
 ```
 
@@ -125,3 +125,10 @@ native-config/          Optional platform Firebase client configuration files
 functions/              Trusted FCM notification sender
 .github/workflows/      Android and iOS build automation
 ```
+
+## v1.2.2 repair notes
+
+- iOS CI now explicitly creates a Capacitor 9 Swift Package Manager project (`--packagemanager SPM`), uses the `App.xcodeproj` project rather than a CocoaPods workspace, and runs on GitHub's Xcode 27 image. Capacitor 9 requires Xcode 27 or newer.
+- The iOS configuration script no longer requires a CocoaPods `Podfile` and continues to build without an iOS Firebase plist (native FCM registration remains disabled until that client config is available).
+- The account-photo preview now lives in a fixed circular frame. Listing covers, gallery thumbnails, upload previews, public profile portraits and the full-screen photo viewer each have explicit responsive dimensions and crop/contain rules.
+- The `esbuild@0.28.2` install script is explicitly approved in the npm project policy to avoid the install-scripts warning in current npm versions.

@@ -1,6 +1,6 @@
 {
   "name": "dera-nepal-mobile",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Native-first rental marketplace for Nepal",
   "private": true,
   "engines": {
@@ -28,5 +28,8 @@
     "@capacitor/cli": "^9.2.0",
     "@capacitor/ios": "^9.2.0",
     "vite": "^7.0.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
   }
 }
