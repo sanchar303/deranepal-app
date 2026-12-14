@@ -80,7 +80,7 @@ jobs:
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
-          name: DeraNepal-Android-v1.2.5-debug
+          name: DeraNepal-Android-v1.2.8-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 21
@@ -150,7 +150,7 @@ jobs:
       - name: Upload unsigned iOS app bundle
         uses: actions/upload-artifact@v4
         with:
-          name: DeraNepal-iOS-v1.2.5-unsigned-app
+          name: DeraNepal-iOS-v1.2.8-unsigned-app
           path: DeraNepal-iOS-Unsigned-App.zip
           if-no-files-found: error
           retention-days: 21
