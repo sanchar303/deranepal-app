@@ -1,0 +1,20 @@
+{
+  "name": "deranepal",
+  "version": "1.1.0",
+  "description": "Dera Nepal rental marketplace for rooms, flatmates, flats and homes across Nepal",
+  "private": true,
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "sync": "npx cap sync"
+  },
+  "dependencies": {
+    "@capacitor/core": "^9.2.0"
+  },
+  "devDependencies": {
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/cli": "^9.2.0",
+    "@capacitor/ios": "^9.2.0"
+  }
+}
