@@ -9,7 +9,7 @@ import { Share } from "@capacitor/share";
 import { Keyboard } from "@capacitor/keyboard";
 import { APP_CONFIG } from "./app-config.js";
 
-/* Dera Nepal 1.2.5 — listing actions, legacy ownership and responsiveness fixes
+/* Dera Nepal 1.2.8 — reliable listing actions and keyboard-safe mobile forms
  * All marketplace records are stored below /dera-nepal in Firebase Realtime Database.
  * This version intentionally does not use Firebase Authentication, as requested.
  */
@@ -77,6 +77,9 @@ let nativeAppListenersBound = false;
 let hapticsBound = false;
 let exploreRenderFrame = 0;
 let liveDataRenderFrame = 0;
+let keyboardVisible = false;
+let keyboardReportedHeight = 0;
+let viewportHeightBeforeKeyboard = 0;
 
 const $ = (id) => document.getElementById(id);
 const isAdmin = () => Boolean(state.currentUser && (
@@ -356,8 +359,26 @@ function formatDate(timestamp) {
 }
 
 function listingImages(listing) {
-  const images = Array.isArray(listing?.images) ? listing.images : (Array.isArray(listing?.gallery) ? listing.gallery : []);
-  return images.map((image) => typeof image === "string" ? { url: image, thumb: image } : image).filter((image) => image?.url);
+  const raw = listing?.images ?? listing?.gallery ?? listing?.photos ?? [];
+  const entries = Array.isArray(raw)
+    ? raw.map((image, index) => [String(index), image])
+    : raw && typeof raw === "object" ? Object.entries(raw) : [];
+  return entries.map(([key, value], index) => {
+    const image = typeof value === "string" ? { url: value, thumb: value } : (value && typeof value === "object" ? value : {});
+    const url = firstNonEmpty(image.url, image.originalUrl, image.display_url, image.imageUrl, image.src);
+    if (!url) return null;
+    const thumb = firstNonEmpty(typeof image.thumb === "string" ? image.thumb : image.thumb?.url, image.thumbnailUrl, image.thumbnail?.url, image.display_url, url);
+    return { ...image, id: firstNonEmpty(image.id, image.imageId, key, `image-${index}`), url, thumb };
+  }).filter(Boolean);
+}
+
+function listingQuestions(listing) {
+  const raw = listing?.questions ?? listing?.screeningQuestions ?? listing?.customQuestions ?? [];
+  const values = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string" ? raw.split(/\r?\n/)
+      : raw && typeof raw === "object" ? Object.values(raw) : [];
+  return values.map((question) => String(question || "").trim()).filter(Boolean).slice(0, 12);
 }
 
 function publicImageMetadata(photo) {
@@ -688,25 +709,85 @@ async function unregisterCurrentPushDevice() {
   state.pushDeviceKey = "";
 }
 
+function measureCurrentViewportHeight() {
+  const candidates = [
+    window.visualViewport?.height,
+    window.innerHeight,
+    document.documentElement?.clientHeight
+  ].map(Number).filter((height) => Number.isFinite(height) && height > 0);
+  return candidates.length ? Math.min(...candidates) : 0;
+}
+
+function updateVisibleViewportHeight() {
+  const currentHeight = measureCurrentViewportHeight();
+  const active = document.activeElement;
+  const editingFieldFocused = active instanceof HTMLElement && active.matches("input, select, textarea, [contenteditable='true']");
+
+  // Keep the last keyboard-free viewport. Capacitor's `body` resize mode does
+  // not change 100dvh, so on both iOS and Android the keyboard height must be
+  // applied to this saved baseline exactly once. If the native WebView already
+  // resized, the measured viewport is smaller and wins through Math.min().
+  if (!keyboardVisible && !editingFieldFocused && currentHeight > 0) {
+    viewportHeightBeforeKeyboard = currentHeight;
+  }
+
+  let visibleHeight = currentHeight;
+  if (keyboardVisible && keyboardReportedHeight > 0) {
+    const baseline = viewportHeightBeforeKeyboard || currentHeight;
+    const keyboardAdjusted = baseline - keyboardReportedHeight;
+    if (keyboardAdjusted > 220) visibleHeight = Math.min(currentHeight || keyboardAdjusted, keyboardAdjusted);
+  }
+
+  if (visibleHeight > 0) {
+    document.documentElement.style.setProperty("--dera-visible-height", `${Math.round(visibleHeight)}px`);
+  }
+}
+
+function scrollFocusedFieldWithinModal(target = document.activeElement) {
+  const focused = target;
+  if (!(focused instanceof HTMLElement) || !focused.matches("input, select, textarea, [contenteditable='true']")) return;
+  const scrollPanel = focused.closest(".modal-body");
+  if (!(scrollPanel instanceof HTMLElement)) return;
+  const fieldRect = focused.getBoundingClientRect();
+  const panelRect = scrollPanel.getBoundingClientRect();
+  const inset = 18;
+  if (fieldRect.bottom > panelRect.bottom - inset) {
+    scrollPanel.scrollTop += fieldRect.bottom - panelRect.bottom + inset;
+  } else if (fieldRect.top < panelRect.top + inset) {
+    scrollPanel.scrollTop -= panelRect.top + inset - fieldRect.top;
+  }
+}
+
 function bindNativeAppExperience() {
   if (!isNative() || nativeAppListenersBound) return;
   nativeAppListenersBound = true;
   // Capacitor 9 SystemBars works with Android edge-to-edge insets. CSS safe-area
   // variables are supplied by capacitor.config.json (SystemBars.insetsHandling=css).
   void SystemBars.setStyle({ style: SystemBarsStyle.Light }).catch(() => {});
-  Keyboard.addListener("keyboardDidShow", ({ keyboardHeight }) => {
+  Keyboard.addListener("keyboardWillShow", ({ keyboardHeight = 0 } = {}) => {
+    // viewportHeightBeforeKeyboard is maintained while the keyboard is hidden;
+    // do not recapture it here because some WebViews resize just before this event.
+    keyboardVisible = true;
+    keyboardReportedHeight = Math.max(0, Number(keyboardHeight) || 0);
     document.body.classList.add("keyboard-open");
-    if (Number.isFinite(Number(keyboardHeight))) {
-      document.documentElement.style.setProperty("--keyboard-height", `${Number(keyboardHeight)}px`);
-    }
-    const focused = document.activeElement;
-    if (focused instanceof HTMLElement) {
-      setTimeout(() => focused.scrollIntoView({ block: "nearest", behavior: "smooth" }), 120);
-    }
+    updateVisibleViewportHeight();
+  });
+  Keyboard.addListener("keyboardDidShow", ({ keyboardHeight = 0 } = {}) => {
+    keyboardVisible = true;
+    if (Number(keyboardHeight) > 0) keyboardReportedHeight = Number(keyboardHeight);
+    document.body.classList.add("keyboard-open");
+    updateVisibleViewportHeight();
+    // Wait for native keyboard animation, then scroll only the modal content.
+    window.setTimeout(() => {
+      updateVisibleViewportHeight();
+      scrollFocusedFieldWithinModal();
+    }, 180);
   });
   Keyboard.addListener("keyboardDidHide", () => {
+    keyboardVisible = false;
+    keyboardReportedHeight = 0;
     document.body.classList.remove("keyboard-open");
-    document.documentElement.style.removeProperty("--keyboard-height");
+    updateVisibleViewportHeight();
   });
   App.addListener("backButton", ({ canGoBack }) => {
     const openModalNode = document.querySelector(".modal-backdrop:not(.hidden)");
@@ -1462,9 +1543,9 @@ function listingCardHtml(item, context = "explore") {
   const distance = listingDistance(item);
   const actions = [`<button type="button" class="button button-primary button-small" data-action="view-listing" data-id="${escapeHtml(item.id)}">View details <span aria-hidden="true">→</span></button>`];
   if (canManage) {
-    actions.push(`<button class="button button-outline button-small" data-action="edit-listing" data-id="${escapeHtml(item.id)}">Edit</button>`);
-    actions.push(`<button class="button button-outline button-small" data-action="toggle-listing" data-id="${escapeHtml(item.id)}">${status === "Available" ? "Mark rented" : "Mark available"}</button>`);
-    actions.push(`<button class="button button-danger button-small" data-action="delete-listing" data-id="${escapeHtml(item.id)}">Remove</button>`);
+    actions.push(`<button type="button" class="button button-outline button-small" data-action="edit-listing" data-id="${escapeHtml(item.id)}">Edit</button>`);
+    actions.push(`<button type="button" class="button button-outline button-small" data-action="toggle-listing" data-id="${escapeHtml(item.id)}">${status === "Available" ? "Mark rented" : "Mark available"}</button>`);
+    actions.push(`<button type="button" class="button button-danger button-small" data-action="delete-listing" data-id="${escapeHtml(item.id)}">Remove</button>`);
   }
   const statusLabel = status === "Available" ? "Available" : status;
   const facts = [item.bathKitchen, item.water, item.parking].filter((value) => value && value !== "Not specified").slice(0, 3);
@@ -1633,12 +1714,12 @@ function openListingDetails(listingId) {
   const embeddedPhone = String(item.hostContact || "").match(/(?:\+977\s*)?(9[6-8]\d{8})/)?.[1] || "";
   const ownerPhone = normalisePhone(item.ownerPhone || item.phone || embeddedPhone);
   const contactButtons = !canManage && phoneIsNepali(ownerPhone)
-    ? `<button class="button button-outline button-small" data-action="call-host" data-phone="${escapeHtml(ownerPhone)}">Call host</button><button class="button button-outline button-small" data-action="whatsapp-host" data-phone="${escapeHtml(ownerPhone)}">WhatsApp</button>`
+    ? `<button type="button" class="button button-outline button-small" data-action="call-host" data-phone="${escapeHtml(ownerPhone)}">Call host</button><button type="button" class="button button-outline button-small" data-action="whatsapp-host" data-phone="${escapeHtml(ownerPhone)}">WhatsApp</button>`
     : "";
   const manageButtons = canManage
-    ? `<button class="button button-outline button-small" data-action="edit-listing" data-id="${escapeHtml(item.id)}">Edit listing</button><button class="button button-outline button-small" data-action="toggle-listing" data-id="${escapeHtml(item.id)}">${String(item.status).toLowerCase() === "available" ? "Mark rented" : "Mark available"}</button><button class="button button-danger button-small" data-action="delete-listing" data-id="${escapeHtml(item.id)}">Remove listing</button>`
+    ? `<button type="button" class="button button-outline button-small" data-action="edit-listing" data-id="${escapeHtml(item.id)}">Edit listing</button><button type="button" class="button button-outline button-small" data-action="toggle-listing" data-id="${escapeHtml(item.id)}">${String(item.status).toLowerCase() === "available" ? "Mark rented" : "Mark available"}</button><button type="button" class="button button-danger button-small" data-action="delete-listing" data-id="${escapeHtml(item.id)}">Remove listing</button>`
     : "";
-  const questionFields = (item.questions || []).map((question, index) => `
+  const questionFields = listingQuestions(item).map((question, index) => `
     <label class="form-field full-span">${escapeHtml(question)} *<input name="question_${index}" required maxlength="220" placeholder="Your answer" /></label>
   `).join("");
 
@@ -1714,7 +1795,7 @@ async function submitRentalRequest(event, listing) {
   const submitButton = form.querySelector("button[type='submit']");
   if (submitButton) { submitButton.disabled = true; submitButton.textContent = "Sending request…"; }
   const formData = new FormData(form);
-  const answers = (listing.questions || []).map((_, index) => String(formData.get(`question_${index}`) || "").trim());
+  const answers = listingQuestions(listing).map((_, index) => String(formData.get(`question_${index}`) || "").trim());
   const requestId = randomId("req");
   const now = Date.now();
   let listingOwnerUid = "";
@@ -1882,19 +1963,6 @@ function renderHost() {
   $("hostListingsContainer").innerHTML = mine.length
     ? mine.map((listing) => listingCardHtml(listing, "host")).join("")
     : emptyStateHtml("You have not listed a space", "Create a listing to let people around Nepal know about a room, flatmate spot, flat or home you have available.", "List your first space", "new-listing", "⌂", "btnCreateFirstListing");
-  const firstSpaceButton = $("btnCreateFirstListing");
-  if (firstSpaceButton && firstSpaceButton.dataset.directBound !== "true") {
-    firstSpaceButton.dataset.directBound = "true";
-    firstSpaceButton.addEventListener("click", async (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      if (firstSpaceButton.disabled || state.actionLocks.has("listing-form-open")) return;
-      firstSpaceButton.disabled = true;
-      try { await openListingForm(); }
-      catch (error) { showToast(error.message || "Could not open the listing form.", true); }
-      finally { if (firstSpaceButton.isConnected) firstSpaceButton.disabled = false; }
-    });
-  }
   $("hostIncomingContainer").innerHTML = incoming.length
     ? incoming.map((request) => requestCardHtml(request, "Host")).join("")
     : emptyStateHtml("No enquiries yet", "When someone requests a visit or applies for one of your spaces, the details will appear here.");
@@ -2098,7 +2166,11 @@ async function uploadAvatar(file) {
 
 /* -------------------- Listing create/edit and host controls -------------------- */
 async function openListingForm(listingId = null) {
-  if (!state.currentUser || state.actionLocks.has("listing-form-open")) return;
+  if (!state.currentUser) {
+    showToast("Please sign in again to manage your spaces.", true);
+    return;
+  }
+  if (state.actionLocks.has("listing-form-open")) return;
   state.actionLocks.add("listing-form-open");
   try {
     editingListingId = listingId;
@@ -2117,22 +2189,10 @@ async function openListingForm(listingId = null) {
     }
     editingListingId = listing?.id || null;
 
+    // Render the editor immediately from the listing snapshot. Private ImgBB
+    // deletion metadata is optional and must never hold the entire form hostage
+    // when the database is slow or the member is offline.
     state.editingImages = listing ? listingImages(listing).map((photo) => ({ ...photo })) : [];
-    if (listing) {
-      try {
-        const imageOwnerUid = await resolveListingOwnerUid(listing).catch(() => "");
-        if (imageOwnerUid) {
-          const privateDeleteLinks = await rtdbGet(`imageDeleteLinks/${imageOwnerUid}/${listing.id}`);
-          state.editingImages = state.editingImages.map((photo, index) => ({
-            ...photo,
-            // Deletion URLs stay in the owner's private record, never on the public listing.
-            deleteUrl: privateDeleteLinks?.[imageDeleteKey(photo, index)] || photo.deleteUrl || ""
-          }));
-        }
-      } catch (error) {
-        console.warn("Could not load ImgBB deletion links for this listing:", error);
-      }
-    }
     state.coverPhotoKey = state.editingImages[0]
       ? `existing:${state.editingImages[0].id || state.editingImages[0].url || 0}`
       : "";
@@ -2143,7 +2203,7 @@ async function openListingForm(listingId = null) {
         latitude: listing.latitude ?? "", longitude: listing.longitude ?? "",
         rent: listing.rent, deposit: listing.deposit, floor: listing.floor, bathKitchen: listing.bathKitchen,
         water: listing.water, parking: listing.parking, utilities: listing.utilities, rules: listing.rules,
-        preferredTenant: listing.preferredTenant, questions: (listing.questions || []).join("\n"), description: listing.description
+        preferredTenant: listing.preferredTenant, questions: listingQuestions(listing).join("\n"), description: listing.description
       }).forEach(([key, value]) => { if (form.elements[key]) form.elements[key].value = value ?? ""; });
     } else {
       form.elements.city.value = "Kathmandu";
@@ -2157,8 +2217,28 @@ async function openListingForm(listingId = null) {
     $("listingSubmitButton").innerHTML = listing ? "Save changes <span aria-hidden='true'>→</span>" : "Publish listing <span aria-hidden='true'>→</span>";
     $("listingContactPreview").textContent = `Your listing will show your name and contact number: ${state.currentUser.name} · +977 ${state.currentUser.phone}`;
     openModal("modalNewListing");
+    if (listing) void hydrateListingImageDeleteLinks(listing);
   } finally {
     state.actionLocks.delete("listing-form-open");
+  }
+}
+
+async function hydrateListingImageDeleteLinks(listing) {
+  const editingId = String(listing?.id || "");
+  if (!editingId) return;
+  try {
+    const ownerUid = await resolveListingOwnerUid(listing);
+    if (!ownerUid) return;
+    const privateDeleteLinks = await rtdbGet(`imageDeleteLinks/${ownerUid}/${editingId}`);
+    if (editingListingId !== editingId || $("modalNewListing")?.classList.contains("hidden")) return;
+    state.editingImages = state.editingImages.map((photo, index) => ({
+      ...photo,
+      // Deletion URLs stay in the owner's private record, never on the public listing.
+      deleteUrl: privateDeleteLinks?.[imageDeleteKey(photo, index)] || photo.deleteUrl || ""
+    }));
+    renderListingPhotoPreview();
+  } catch (error) {
+    console.warn("Could not load ImgBB deletion links for this listing:", error);
   }
 }
 
@@ -2252,10 +2332,15 @@ async function toggleListingStatus(listingId) {
   const listing = findListingById(listingId);
   const canonicalId = listing?.id || String(listingId || "");
   const lock = `listing-status:${canonicalId}`;
-  if (!listing || !canManageListing(listing) || state.actionLocks.has(lock)) {
-    if (listing && !canManageListing(listing)) showToast("Only the listing owner or administrator can change this space.", true);
+  if (!listing) {
+    showToast("We could not find this property. Refresh My Spaces and try again.", true);
     return;
   }
+  if (!canManageListing(listing)) {
+    showToast("Only the listing owner or administrator can change this space.", true);
+    return;
+  }
+  if (state.actionLocks.has(lock)) return;
   state.actionLocks.add(lock);
   const nextStatus = String(listing.status || "Available").toLowerCase() === "available" ? "Rented" : "Available";
   try {
@@ -2263,20 +2348,85 @@ async function toggleListingStatus(listingId) {
     listing.status = nextStatus;
     listing.updatedAt = Date.now();
     renderAll();
+    if (!$("modalListingDetail")?.classList.contains("hidden")) openListingDetails(canonicalId);
     showToast(nextStatus === "Rented" ? "This space is now marked as rented." : "This space is available again.");
   } catch (error) { showToast(error.message || "Could not update listing.", true); }
   finally { state.actionLocks.delete(lock); }
+}
+
+function confirmInApp({ title = "Are you sure?", message = "This action cannot be undone.", confirmLabel = "Continue", danger = false } = {}) {
+  return new Promise((resolve) => {
+    const backdrop = document.createElement("div");
+    backdrop.className = "action-confirm-backdrop";
+    backdrop.setAttribute("role", "presentation");
+    const dialog = document.createElement("section");
+    dialog.className = "action-confirm-dialog";
+    dialog.setAttribute("role", "alertdialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.setAttribute("aria-labelledby", "actionConfirmTitle");
+    dialog.setAttribute("aria-describedby", "actionConfirmMessage");
+    const heading = document.createElement("h2");
+    heading.id = "actionConfirmTitle";
+    heading.textContent = title;
+    const copy = document.createElement("p");
+    copy.id = "actionConfirmMessage";
+    copy.textContent = message;
+    const actions = document.createElement("div");
+    actions.className = "action-confirm-actions";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "button button-outline";
+    cancel.textContent = "Cancel";
+    const confirm = document.createElement("button");
+    confirm.type = "button";
+    confirm.className = `button ${danger ? "button-danger" : "button-primary"}`;
+    confirm.textContent = confirmLabel;
+    actions.append(cancel, confirm);
+    dialog.append(heading, copy, actions);
+    backdrop.append(dialog);
+    document.body.append(backdrop);
+    document.body.classList.add("confirm-open");
+    let finished = false;
+    const finish = (value) => {
+      if (finished) return;
+      finished = true;
+      backdrop.remove();
+      if (!document.querySelector(".action-confirm-backdrop")) document.body.classList.remove("confirm-open");
+      document.removeEventListener("keydown", onKeyDown, true);
+      resolve(value);
+    };
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") { event.preventDefault(); finish(false); }
+      if (event.key === "Enter" && document.activeElement === confirm) { event.preventDefault(); finish(true); }
+    };
+    cancel.addEventListener("click", () => finish(false));
+    confirm.addEventListener("click", () => finish(true));
+    backdrop.addEventListener("click", (event) => { if (event.target === backdrop) finish(false); });
+    document.addEventListener("keydown", onKeyDown, true);
+    requestAnimationFrame(() => cancel.focus());
+  });
 }
 
 async function deleteListing(listingId) {
   const listing = findListingById(listingId);
   const canonicalId = listing?.id || String(listingId || "");
   const lock = `listing-delete:${canonicalId}`;
-  if (!listing || !canManageListing(listing) || state.actionLocks.has(lock)) {
-    if (listing && !canManageListing(listing)) showToast("Only the listing owner or administrator can remove this space.", true);
+  if (!listing) {
+    showToast("We could not find this property. Refresh My Spaces and try again.", true);
     return;
   }
-  if (!window.confirm(`Remove “${listing.title || "this listing"}” from Dera Nepal? This cannot be undone.`)) return;
+  if (!canManageListing(listing)) {
+    showToast("Only the listing owner or administrator can remove this space.", true);
+    return;
+  }
+  if (state.actionLocks.has(lock)) return;
+  const confirmed = await confirmInApp({
+    title: "Remove this property?",
+    message: `“${listing.title || "This listing"}” will be removed from Dera Nepal. This cannot be undone.`,
+    confirmLabel: "Remove property",
+    danger: true
+  });
+  if (!confirmed) return;
   state.actionLocks.add(lock);
   try {
     const imageOwnerUid = await resolveListingOwnerUid(listing).catch(() => "");
@@ -2462,7 +2612,7 @@ function openWorkflow(requestId, actorRole) {
   state.activeWorkflow = { requestId, actorRole: role };
   $("workflowTitle").textContent = role === "Admin" ? "Administrator review" : (role === "Host" ? "Host workspace" : "Your rental request");
 
-  const answers = (listing?.questions || []).map((question, index) => `
+  const answers = listingQuestions(listing).map((question, index) => `
     <div class="question-answer"><small>${escapeHtml(question)}</small><strong>${escapeHtml((request.answers || [])[index] || "No answer supplied")}</strong></div>
   `).join("");
   const checklist = (request.checklist || []).map((item, index) => `
@@ -2951,8 +3101,18 @@ function openImageViewer(url) {
 
 /* -------------------- Modal and action routing -------------------- */
 function openModal(id) {
-  $(id)?.classList.remove("hidden");
+  const modal = $(id);
+  if (!modal) {
+    showToast("This screen is unavailable in the current app version. Please update Dera Nepal.", true);
+    return;
+  }
+  modal.classList.remove("hidden");
   document.body.classList.add("modal-open");
+  requestAnimationFrame(() => {
+    updateVisibleViewportHeight();
+    const firstField = modal.querySelector("input:not([type='hidden']):not([disabled]), select:not([disabled]), textarea:not([disabled])");
+    if (firstField && document.body.classList.contains("keyboard-open")) scrollFocusedFieldWithinModal(firstField);
+  });
 }
 
 function closeModal(id) {
@@ -2975,9 +3135,9 @@ function closeAllModals() {
   state.activeMessageUnsubscribe = null;
 }
 
-async function handleAction(button) {
-  const { action, id, role, status, index, source, photoKey, lat, lng, url } = button.dataset;
-  if (button.disabled || button.getAttribute("aria-disabled") === "true") return;
+async function handleAction(actionSource) {
+  const data = actionSource?.dataset || actionSource || {};
+  const { action, id, role, status, index, source, photoKey, lat, lng, url } = data;
   switch (action) {
     case "view-listing": openListingDetails(id); break;
     case "edit-listing": await openListingForm(id); break;
@@ -3015,12 +3175,12 @@ async function handleAction(button) {
     case "open-map": await openExternalUrl(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${lat},${lng}`)}`); break;
     case "share-listing": await shareListing(id); break;
     case "call-host": {
-      const phone = normalisePhone(button.dataset.phone);
+      const phone = normalisePhone(data.phone);
       if (phoneIsNepali(phone)) window.location.href = `tel:+977${phone}`;
       break;
     }
     case "whatsapp-host": {
-      const phone = normalisePhone(button.dataset.phone);
+      const phone = normalisePhone(data.phone);
       if (phoneIsNepali(phone)) await openExternalUrl(`https://wa.me/977${phone}`);
       break;
     }
@@ -3028,6 +3188,55 @@ async function handleAction(button) {
     default:
       console.warn("Unknown Dera Nepal action:", action);
       showToast("This action is not available in this build. Please update the app.", true);
+  }
+}
+
+function dispatchDataActionClick(event) {
+  try {
+    const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+    const fromPath = path.find((node) => node?.nodeType === 1 && node.matches?.("[data-action]"));
+    const target = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
+    const actionButton = fromPath || target?.closest?.("[data-action]");
+    if (!actionButton) return;
+
+    const actionData = { ...actionButton.dataset };
+    const action = actionData.action || "unknown";
+    const id = actionData.id || actionData.index || actionData.photoKey || "";
+    const lockKey = `ui-action:${action}:${id}`;
+    event.preventDefault();
+    event.stopPropagation();
+
+    const isButton = String(actionButton.tagName || "").toLowerCase() === "button";
+    if (actionButton.disabled || actionButton.getAttribute("aria-disabled") === "true" || state.actionLocks.has(lockKey)) return;
+
+    // Snapshot before any disable/render operation; this remains valid even if
+    // the active card or modal is replaced during the asynchronous operation.
+    state.actionLocks.add(lockKey);
+    const wasDisabled = isButton ? actionButton.disabled : false;
+    if (isButton) actionButton.disabled = true;
+    if (actionButton.dataset) actionButton.dataset.processing = "true";
+    actionButton.setAttribute("aria-busy", "true");
+    actionButton.classList?.add("is-processing");
+
+    void (async () => {
+      try {
+        await handleAction(actionData);
+      } catch (error) {
+        console.error("Dera Nepal action failed:", action, error);
+        showToast(error?.message || `Could not complete ${action.replaceAll("-", " ")}. Please try again.`, true);
+      } finally {
+        state.actionLocks.delete(lockKey);
+        if (actionButton.isConnected) {
+          if (actionButton.dataset) actionButton.dataset.processing = "false";
+          actionButton.removeAttribute("aria-busy");
+          actionButton.classList?.remove("is-processing");
+          if (isButton && !wasDisabled) actionButton.disabled = false;
+        }
+      }
+    })();
+  } catch (error) {
+    console.error("Dera Nepal could not route a tap:", error);
+    showToast("That action could not be opened. Please try again.", true);
   }
 }
 
@@ -3179,37 +3388,27 @@ function bindEvents() {
     if (event.target === backdrop) closeModal(backdrop.id);
   }));
 
-  document.addEventListener("click", async (event) => {
-    const origin = event.target instanceof Element ? event.target : event.target?.parentElement;
-    const actionButton = origin?.closest?.("[data-action]");
-    if (actionButton) {
-      event.preventDefault();
-      if (actionButton.dataset.processing === "true" || actionButton.disabled) return;
-      const nativeControl = actionButton instanceof HTMLButtonElement || actionButton instanceof HTMLInputElement;
-      const wasDisabled = nativeControl ? actionButton.disabled : false;
-      actionButton.dataset.processing = "true";
-      actionButton.setAttribute("aria-busy", "true");
-      if (nativeControl) actionButton.disabled = true;
-      actionButton.classList.add("is-processing");
-      try { await handleAction(actionButton); }
-      catch (error) { showToast(error.message || "That action could not be completed.", true); }
-      finally {
-        if (actionButton.isConnected) {
-          actionButton.dataset.processing = "false";
-          actionButton.removeAttribute("aria-busy");
-          actionButton.classList.remove("is-processing");
-          if (nativeControl && !wasDisabled) actionButton.disabled = false;
-        }
-      }
-      return;
-    }
-    if (!event.target.closest(".account-menu-wrap")) {
+  // Capture-phase delegation survives inner component handlers and handles
+  // dynamically rendered listing cards, detail sheets and empty states.
+  document.addEventListener("click", dispatchDataActionClick, { capture: true });
+  document.addEventListener("click", (event) => {
+    const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+    if (!target?.closest?.(".account-menu-wrap")) {
       $("accountMenu").classList.add("hidden");
       $("accountMenuButton").setAttribute("aria-expanded", "false");
     }
-    if (!event.target.closest(".notification-wrap")) closeNotificationPanel();
+    if (!target?.closest?.(".notification-wrap")) closeNotificationPanel();
   });
 
+  updateVisibleViewportHeight();
+  window.addEventListener("resize", updateVisibleViewportHeight, { passive: true });
+  window.visualViewport?.addEventListener("resize", updateVisibleViewportHeight, { passive: true });
+  window.visualViewport?.addEventListener("scroll", updateVisibleViewportHeight, { passive: true });
+  document.addEventListener("focusin", (event) => {
+    if (document.body.classList.contains("keyboard-open")) {
+      requestAnimationFrame(() => scrollFocusedFieldWithinModal(event.target));
+    }
+  });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") { closeAllModals(); closeNotificationPanel(); }
   });

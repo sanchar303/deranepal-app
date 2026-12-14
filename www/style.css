@@ -1064,7 +1064,6 @@ button.is-processing::after { content: ""; display: inline-block; width: 10px; h
 
 /* Native keyboard ergonomics: keep the active field visible and move bottom controls out of the way. */
 .keyboard-open .mobile-nav { display: none !important; }
-.keyboard-open .modal-dialog { max-height: calc(100dvh - var(--keyboard-height, 0px) - var(--safe-top)); }
 .keyboard-open .modal-body { overscroll-behavior: contain; }
 
 
@@ -1552,4 +1551,204 @@ picture {
 }
 @media (prefers-reduced-motion: reduce) {
   .empty-state .button, .listing-title-button, .listing-photo-frame { scroll-behavior: auto; transition: none !important; }
+}
+
+/* Dera Nepal v1.2.8 — dependable touch actions and keyboard-safe bottom sheets. */
+.listing-actions,
+.detail-action-row {
+  position: relative;
+  z-index: 3;
+  isolation: isolate;
+}
+.listing-actions .button,
+.detail-action-row .button {
+  position: relative;
+  z-index: 1;
+  pointer-events: auto;
+  touch-action: manipulation;
+}
+.listing-card,
+.listing-card * {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* A modal is a fixed header plus a independently scrollable content area. */
+.modal-dialog {
+  min-height: 0;
+}
+.modal-header {
+  flex: 0 0 auto;
+}
+.modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scroll-padding-block: 22px;
+}
+#modalNewListing > .modal-dialog,
+#modalNewListing .modal-dialog {
+  min-height: 0;
+}
+#formNewListing {
+  min-height: 0;
+  align-content: start;
+  padding-bottom: max(22px, var(--safe-bottom));
+}
+
+@media (max-width: 720px) {
+  .modal-backdrop:not(.image-viewer-backdrop) {
+    height: 100dvh;
+    max-height: 100dvh;
+    min-height: 0;
+    align-items: flex-end;
+  }
+  .modal-dialog,
+  .modal-wide,
+  .modal-small {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: min(92dvh, 900px);
+    max-height: min(92dvh, 900px);
+    min-height: 0;
+    margin: 0;
+  }
+  .modal-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    height: auto;
+    max-height: none;
+    padding-bottom: max(22px, var(--safe-bottom));
+  }
+  body.keyboard-open .modal-backdrop:not(.image-viewer-backdrop) {
+    height: var(--dera-visible-height, 100dvh);
+    max-height: var(--dera-visible-height, 100dvh);
+    min-height: 0;
+    align-items: flex-end;
+  }
+  /* Do not subtract keyboardHeight from 100dvh: Android may already have
+     resized the visual viewport, so doing both collapses the sheet twice. */
+  body.keyboard-open .modal-dialog,
+  body.keyboard-open .modal-wide,
+  body.keyboard-open .modal-small {
+    height: var(--dera-visible-height, 100dvh);
+    max-height: var(--dera-visible-height, 100dvh);
+    min-height: 0;
+    border-radius: 16px 16px 0 0;
+  }
+  body.keyboard-open .modal-header {
+    min-height: 60px;
+  }
+  body.keyboard-open .modal-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+}
+
+/* App-native confirmation for destructive actions; no WebView JS confirm(). */
+body.confirm-open {
+  overflow: hidden;
+}
+.action-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1500;
+  display: grid;
+  place-items: center;
+  padding: max(20px, var(--safe-top)) max(16px, var(--safe-right)) max(20px, var(--safe-bottom)) max(16px, var(--safe-left));
+  background: rgba(13, 23, 17, .48);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  animation: fade-in .16s ease both;
+}
+.action-confirm-dialog {
+  width: min(100%, 420px);
+  padding: 23px;
+  border: 1px solid rgba(255,255,255,.8);
+  border-radius: 20px;
+  background: #fff;
+  box-shadow: 0 24px 70px rgba(10,25,16,.24);
+  animation: modal-in .18s ease both;
+}
+.action-confirm-dialog h2 {
+  margin: 0;
+  color: var(--ink);
+  font: 800 19px/1.3 var(--display);
+}
+.action-confirm-dialog p {
+  margin: 9px 0 20px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.action-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 9px;
+}
+.action-confirm-actions .button {
+  min-width: 112px;
+  min-height: 44px;
+}
+@media (max-width: 520px) {
+  .action-confirm-dialog {
+    width: 100%;
+    padding: 20px;
+    border-radius: 18px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .action-confirm-backdrop,
+  .action-confirm-dialog { animation: none; }
+}
+
+
+/* v1.2.7: keyboard-safe sheets and reliable touch targets. */
+body.modal-open { overflow: hidden; overscroll-behavior: none; }
+.modal-backdrop { overscroll-behavior: contain; }
+.modal-dialog { box-sizing: border-box; min-height: 0; }
+.modal-header { position: relative; z-index: 1; }
+.modal-body { min-height: 0; overscroll-behavior-y: contain; }
+.modal-body :is(input, select, textarea) { scroll-margin-block: 18px; }
+.listing-actions .button, .detail-action-row .button, .empty-state .button { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+@media (max-width: 720px) {
+  .modal-backdrop:not(.image-viewer-backdrop) {
+    box-sizing: border-box;
+    height: var(--dera-visible-height, 100dvh);
+    max-height: var(--dera-visible-height, 100dvh);
+    min-height: 0;
+    padding-bottom: 0;
+    align-items: stretch;
+  }
+  .modal-backdrop:not(.image-viewer-backdrop) > .modal-dialog {
+    flex: 1 1 auto;
+    width: 100%;
+    height: min(92%, 900px);
+    max-height: 100%;
+    min-height: 0;
+    margin-top: auto;
+    padding-bottom: max(0px, var(--safe-bottom));
+  }
+  body.keyboard-open .modal-backdrop:not(.image-viewer-backdrop) > .modal-dialog {
+    height: 100%;
+    max-height: 100%;
+    border-radius: 17px 17px 0 0;
+  }
+  #formNewListing {
+    display: grid;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    align-content: start;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-y: contain;
+  }
 }
