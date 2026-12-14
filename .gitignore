@@ -1,0 +1,8 @@
+node_modules/
+dist/
+android/
+ios/
+functions/node_modules/
+.DS_Store
+*.log
+.DeraNepal*
