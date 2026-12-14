@@ -1,7 +1,7 @@
 {
   "appId": "np.com.deranepal.app",
   "appName": "Dera Nepal",
-  "webDir": "www",
+  "webDir": "dist",
   "server": {
     "androidScheme": "https"
   },
@@ -9,8 +9,33 @@
     "contentInset": "always"
   },
   "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 650,
+      "backgroundColor": "#f5f4ef",
+      "showSpinner": false
+    },
+    "PushNotifications": {
+      "presentationOptions": [
+        "badge",
+        "sound",
+        "banner",
+        "list"
+      ]
+    },
+    "Camera": {
+      "photosPrompt": "Allow Dera Nepal to access photos so you can add property and profile pictures.",
+      "cameraPrompt": "Allow Dera Nepal to take property photos."
+    },
+    "Keyboard": {
+      "resize": "body",
+      "style": "LIGHT",
+      "resizeOnFullScreen": true
+    },
     "SystemBars": {
-      "insetsHandling": "native"
+      "insetsHandling": "css",
+      "style": "LIGHT",
+      "hidden": false,
+      "animation": "NONE"
     }
   }
 }

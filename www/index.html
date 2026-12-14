@@ -101,6 +101,7 @@
 
       <nav class="desktop-nav" aria-label="Main navigation">
         <button class="nav-link active" data-view="explore">Explore</button>
+        <button class="nav-link" data-view="saved">Saved</button>
         <button class="nav-link" data-view="activity">My activity</button>
         <button class="nav-link" data-view="host">My spaces</button>
         <button class="nav-link admin-nav hidden" data-view="admin">Admin</button>
@@ -129,7 +130,8 @@
           </button>
           <div id="accountMenu" class="account-menu hidden">
             <div class="account-menu-person"><strong id="menuAccountName"></strong><small id="menuAccountEmail"></small></div>
-            <button id="btnEditAccount" type="button">Account details</button>
+            <button id="btnEditAccount" type="button">Edit profile</button>
+            <button id="btnViewMyProfile" type="button">View public profile</button>
             <button id="btnSignOut" type="button" class="menu-signout">Sign out</button>
           </div>
         </div>
@@ -153,11 +155,16 @@
             <span class="search-symbol" aria-hidden="true">⌕</span>
             <input id="searchQuery" type="search" placeholder="Search by area, landmark or city" autocomplete="off" />
           </div>
-          <label class="filter-select"><span>City</span><select id="cityFilter"><option value="ALL">All cities</option><option>Kathmandu</option><option>Lalitpur</option><option>Bhaktapur</option><option>Pokhara</option><option>Chitwan</option><option>Biratnagar</option><option>Butwal</option><option>Dharan</option><option>Other</option></select></label>
+          <label class="filter-select"><span>City / district</span><select id="cityFilter"><option value="ALL">All Nepal</option><option>Kathmandu</option><option>Lalitpur</option><option>Bhaktapur</option><option>Kirtipur</option><option>Madhyapur Thimi</option><option>Pokhara</option><option>Bharatpur</option><option>Ratnanagar</option><option>Biratnagar</option><option>Itahari</option><option>Dharan</option><option>Damak</option><option>Birtamod</option><option>Mechinagar</option><option>Janakpur</option><option>Birgunj</option><option>Hetauda</option><option>Kalaiya</option><option>Gaur</option><option>Lahan</option><option>Rajbiraj</option><option>Dhangadhi</option><option>Mahendranagar</option><option>Tikapur</option><option>Nepalgunj</option><option>Kohalpur</option><option>Gulariya</option><option>Tulsipur</option><option>Ghorahi</option><option>Butwal</option><option>Siddharthanagar</option><option>Tilottama</option><option>Bardaghat</option><option>Waling</option><option>Putalibazar</option><option>Baglung</option><option>Beni</option><option>Gorkha</option><option>Damauli</option><option>Lekhnath</option><option>Banepa</option><option>Dhulikhel</option><option>Panauti</option><option>Bhimdatta</option><option>Amargadhi</option><option>Dasharathchand</option><option>Dipayal Silgadhi</option><option>Mangalsen</option><option>Martadi</option><option>Jumla</option><option>Chandannath</option><option>Gamgadhi</option><option>Simikot</option><option>Dunai</option><option>Jomsom</option><option>Besisahar</option><option>Chame</option><option>Manthali</option><option>Sindhulimadhi</option><option>Ilam</option><option>Phidim</option><option>Taplejung</option><option>Khandbari</option><option>Bhojpur</option><option>Dhankuta</option><option>Inaruwa</option><option>Okhaldhunga</option><option>Salleri</option><option>Charikot</option><option>Jaleshwar</option><option>Malangwa</option><option>Taulihawa</option><option>Tamghas</option><option>Sandhikharka</option><option>Pyuthan</option><option>Salyan</option><option>Rukumkot</option><option>Musikot</option><option>Birendranagar</option><option>Dailekh</option><option>Jajarkot</option><option>Dunai</option><option>Other</option></select></label>
           <label class="filter-select"><span>Monthly budget</span><select id="budgetFilter"><option value="99999999">Any budget</option><option value="10000">Up to रु 10,000</option><option value="18000">Up to रु 18,000</option><option value="30000">Up to रु 30,000</option><option value="60000">Up to रु 60,000</option><option value="100000">Up to रु 1,00,000</option></select></label>
           <button id="btnClearFilters" class="clear-filters" type="button">Reset</button>
         </div>
 
+        <div class="discovery-tools">
+          <button id="btnNearMe" class="nearby-button" type="button"><span aria-hidden="true">⌖</span> Find near me</button>
+          <label class="nearby-radius">Within <select id="nearbyRadius"><option value="5">5 km</option><option value="10" selected>10 km</option><option value="25">25 km</option><option value="50">50 km</option><option value="100">100 km</option></select></label>
+          <span id="nearbyStatus" class="nearby-status">Explore places across Nepal</span>
+        </div>
         <div class="filter-strip" id="typeFilters" aria-label="Property type filters">
           <button class="filter-chip active" data-type="ALL">All spaces</button>
           <button class="filter-chip" data-type="Single Room">Rooms</button>
@@ -175,6 +182,12 @@
       </section>
 
       <!-- User activity -->
+      <section id="view-saved" class="view">
+        <div class="page-heading"><span class="eyebrow">YOUR SHORTLIST</span><h1>Saved spaces</h1><p>Keep the places you like together and compare them when you're ready.</p></div>
+        <div class="section-toolbar"><div><h2>Your favourites</h2><p>Only you can see the spaces you've saved.</p></div><span id="savedCount" class="count-badge">0</span></div>
+        <div id="savedListingsContainer" class="listing-grid"></div>
+      </section>
+
       <section id="view-activity" class="view">
         <div class="page-heading"><span class="eyebrow">YOUR RENTAL JOURNEY</span><h1>My activity</h1><p>Keep track of the spaces you have enquired about and the conversations around them.</p></div>
         <div class="section-toolbar"><div><h2>Rental requests</h2><p>Visits, applications and updates in one place.</p></div><span id="myRequestsCount" class="count-badge">0</span></div>
@@ -204,20 +217,30 @@
           <button class="admin-tab" data-admin-tab="listings">Listings <span id="adminListingsCount">0</span></button>
           <button class="admin-tab" data-admin-tab="requests">Requests <span id="adminRequestsCount">0</span></button>
           <button class="admin-tab" data-admin-tab="users">Members <span id="adminUsersCount">0</span></button>
+          <button class="admin-tab" data-admin-tab="reports">Reports <span id="adminReportsCount">0</span></button>
           <button class="admin-tab" data-admin-tab="database">Database</button>
         </div>
         <div id="adminPaneOverview" class="admin-pane">
-          <div class="admin-overview-grid"><div class="admin-note-card"><span class="eyebrow">MARKETPLACE HEALTH</span><h2>Everything in one place.</h2><p>Review new listings, check member activity and keep rental requests moving. Changes made here are saved to the Dera Nepal RTDB folder.</p><div class="overview-shortcuts"><button class="button button-primary" data-admin-jump="listings">Manage listings</button><button class="button button-outline" data-admin-jump="users">Manage members</button></div></div><div class="admin-quick-card"><h3>Recent activity</h3><div id="adminRecentActivity"></div></div></div>
+          <div class="admin-overview-grid"><div class="admin-note-card"><span class="eyebrow">MARKETPLACE HEALTH</span><h2>Everything in one place.</h2><p>Review new listings, check member activity and keep rental requests moving. Changes made here are saved to the Dera Nepal RTDB folder.</p><div class="overview-shortcuts"><button class="button button-primary" data-admin-jump="listings">Manage listings</button><button class="button button-outline" data-admin-jump="users">Manage members</button></div></div><div class="admin-quick-card"><h3>Recent activity</h3><div id="adminRecentActivity"></div></div>
+            <div class="admin-broadcast-card">
+              <span class="eyebrow">COMMUNITY UPDATE</span><h3>Send an announcement</h3>
+              <p>Send a useful update to active Dera Nepal members. It appears in their notification inbox and can trigger a phone notification when push is configured.</p>
+              <label class="form-field">Announcement title<input id="adminAnnouncementTitle" maxlength="90" placeholder="e.g. New rental safety guidelines" /></label>
+              <label class="form-field">Message<textarea id="adminAnnouncementMessage" rows="3" maxlength="220" placeholder="Write a short, helpful update for members…"></textarea></label>
+              <button id="btnSendAdminAnnouncement" class="button button-primary" data-action="send-admin-announcement" type="button">Send announcement</button>
+            </div></div>
         </div>
         <div id="adminPaneListings" class="admin-pane hidden"><div class="section-toolbar"><div><h2>All listings</h2><p>Review, update or remove any rental post.</p></div></div><div id="adminListingsContainer" class="listing-grid"></div></div>
         <div id="adminPaneRequests" class="admin-pane hidden"><div class="section-toolbar"><div><h2>All rental requests</h2><p>Review applications and manage their status.</p></div></div><div id="adminRequestsContainer" class="request-list"></div></div>
         <div id="adminPaneUsers" class="admin-pane hidden"><div class="section-toolbar"><div><h2>Registered members</h2><p>Manage account access and roles.</p></div><span class="admin-private-note">Password credentials are not shown here.</span></div><div id="adminUsersContainer" class="member-table-wrap"></div></div>
+        <div id="adminPaneReports" class="admin-pane hidden"><div class="section-toolbar"><div><h2>Member reports</h2><p>Review listings or member accounts reported by the community.</p></div></div><div id="adminReportsContainer" class="request-list"></div></div>
         <div id="adminPaneDatabase" class="admin-pane hidden"><div class="database-card"><span class="eyebrow">DATABASE LOCATION</span><h2>One organised home for your app data.</h2><p>All Dera Nepal records are stored under the following Realtime Database path.</p><code>/dera-nepal</code><div class="database-contents" id="databaseContents"></div><div class="database-actions"><button id="btnRefreshAdminData" class="button button-outline">Refresh database data</button><button id="btnExportDatabase2" class="button button-primary">Download full backup</button><button id="btnChooseDatabaseRestore" class="button button-outline">Restore from backup</button><input id="restoreDatabaseFile" class="hidden" type="file" accept="application/json,.json" /></div><p class="database-warning">A backup contains private account and rental information. Store it safely and do not share it publicly.</p></div></div>
       </section>
     </main>
 
     <nav class="mobile-nav" aria-label="Mobile navigation">
       <button class="mobile-nav-item active" data-view="explore"><span class="mobile-nav-icon">⌕</span><span>Explore</span></button>
+      <button class="mobile-nav-item" data-view="saved"><span class="mobile-nav-icon">♡</span><span>Saved</span></button>
       <button class="mobile-nav-item" data-view="activity"><span class="mobile-nav-icon">▤</span><span>Activity</span></button>
       <button class="mobile-nav-item" data-view="host"><span class="mobile-nav-icon">＋</span><span>My spaces</span></button>
       <button class="mobile-nav-item admin-nav hidden" data-view="admin"><span class="mobile-nav-icon">◈</span><span>Admin</span></button>
@@ -234,9 +257,10 @@
       <label class="form-field full-span">Listing title *<input name="title" required maxlength="90" placeholder="e.g. Bright room near Patan Durbar Square" /></label>
       <div class="form-grid-two">
         <label class="form-field">Property type *<select name="type" required><option value="Single Room">Single room</option><option value="Flatmate">Flatmate / shared space</option><option value="1BHK/2BHK Flat">Flat / apartment</option><option value="Full House">Full house</option><option value="Commercial Unit">Commercial space</option></select></label>
-        <label class="form-field">City *<select name="city" required><option>Kathmandu</option><option>Lalitpur</option><option>Bhaktapur</option><option>Pokhara</option><option>Chitwan</option><option>Biratnagar</option><option>Butwal</option><option>Dharan</option><option>Other</option></select></label>
+        <label class="form-field">City / district *<select name="city" required><option selected>Kathmandu</option><option >Lalitpur</option><option >Bhaktapur</option><option >Kirtipur</option><option >Madhyapur Thimi</option><option >Pokhara</option><option >Bharatpur</option><option >Ratnanagar</option><option >Biratnagar</option><option >Itahari</option><option >Dharan</option><option >Damak</option><option >Birtamod</option><option >Mechinagar</option><option >Janakpur</option><option >Birgunj</option><option >Hetauda</option><option >Kalaiya</option><option >Gaur</option><option >Lahan</option><option >Rajbiraj</option><option >Dhangadhi</option><option >Mahendranagar</option><option >Tikapur</option><option >Nepalgunj</option><option >Kohalpur</option><option >Gulariya</option><option >Tulsipur</option><option >Ghorahi</option><option >Butwal</option><option >Siddharthanagar</option><option >Tilottama</option><option >Bardaghat</option><option >Waling</option><option >Putalibazar</option><option >Baglung</option><option >Beni</option><option >Gorkha</option><option >Damauli</option><option >Lekhnath</option><option >Banepa</option><option >Dhulikhel</option><option >Panauti</option><option >Bhimdatta</option><option >Amargadhi</option><option >Dasharathchand</option><option >Dipayal Silgadhi</option><option >Mangalsen</option><option >Martadi</option><option >Jumla</option><option >Chandannath</option><option >Gamgadhi</option><option >Simikot</option><option >Dunai</option><option >Jomsom</option><option >Besisahar</option><option >Chame</option><option >Manthali</option><option >Sindhulimadhi</option><option >Ilam</option><option >Phidim</option><option >Taplejung</option><option >Khandbari</option><option >Bhojpur</option><option >Dhankuta</option><option >Inaruwa</option><option >Okhaldhunga</option><option >Salleri</option><option >Charikot</option><option >Jaleshwar</option><option >Malangwa</option><option >Taulihawa</option><option >Tamghas</option><option >Sandhikharka</option><option >Pyuthan</option><option >Salyan</option><option >Rukumkot</option><option >Musikot</option><option >Birendranagar</option><option >Dailekh</option><option >Jajarkot</option><option >Dunai</option><option >Other</option></select></label>
       </div>
       <label class="form-field full-span">Area and nearest landmark *<input name="location" required maxlength="120" placeholder="e.g. Jhamsikhel, close to the main road" /></label>
+      <div class="location-capture full-span"><div><strong>Property location</strong><small id="listingLocationStatus">Add an approximate map location to help people find spaces nearby.</small></div><button id="btnCaptureListingLocation" class="button button-outline button-small" type="button">Use current location</button><input type="hidden" name="latitude" /><input type="hidden" name="longitude" /></div>
       <div class="form-grid-two">
         <label class="form-field">Monthly rent (NPR) *<input name="rent" type="number" min="500" max="10000000" required placeholder="18000" /></label>
         <label class="form-field">Security deposit (NPR)<input name="deposit" type="number" min="0" max="10000000" placeholder="18000" /></label>
@@ -256,6 +280,12 @@
       <label class="form-field full-span">Who would this space suit?<input name="preferredTenant" maxlength="100" placeholder="Students, working professionals, small family..." /></label>
       <label class="form-field full-span">Screening questions <small>Optional. Add one question per line.</small><textarea name="questions" rows="3" maxlength="700" placeholder="How many people will be staying?&#10;What is your occupation or college?"></textarea></label>
       <label class="form-field full-span">Description and additional details<textarea name="description" rows="4" maxlength="1600" placeholder="Describe the space, surroundings, facilities and any useful details."></textarea></label>
+      <section class="photo-uploader full-span" aria-label="Property photo gallery">
+        <div class="photo-uploader-heading"><div><strong>Property photographs</strong><small>Add up to 10 clear photos. Your first photo becomes the cover.</small></div><span id="photoCountLabel" class="photo-count">0 / 10</span></div>
+        <div class="photo-uploader-actions"><button id="btnChooseListingPhotos" class="button button-outline button-small" type="button">Choose photos</button><button id="btnCaptureListingPhoto" class="button button-outline button-small" type="button">Take a photo</button><input id="listingPhotosInput" class="hidden" type="file" accept="image/*" multiple /></div>
+        <div id="listingPhotoPreview" class="photo-preview-grid"></div>
+        <div id="uploadProgressPanel" class="upload-progress-panel hidden" role="status" aria-live="polite"><div class="upload-progress-copy"><strong id="uploadProgressTitle">Uploading photographs</strong><span id="uploadProgressPercent">0%</span></div><div id="uploadProgressTrack" class="upload-progress-track" role="progressbar" aria-label="Property photo upload progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="uploadProgressBar"></span></div><small id="uploadProgressDetail">Preparing your photographs…</small></div>
+      </section>
       <div class="listing-contact-note" id="listingContactPreview"></div>
       <button class="button button-primary full-span" type="submit" id="listingSubmitButton">Publish listing <span aria-hidden="true">→</span></button>
     </form>
@@ -265,8 +295,11 @@
   <div id="modalWorkflow" class="modal-backdrop hidden" role="presentation"><section class="modal-dialog modal-wide" role="dialog" aria-modal="true" aria-labelledby="workflowTitle"><header class="modal-header"><div><span class="eyebrow">RENTAL REQUEST</span><h2 id="workflowTitle">Request workspace</h2></div><button class="modal-close" data-close="modalWorkflow" aria-label="Close">×</button></header><div id="workflowBody" class="modal-body"></div></section></div>
 
   <!-- Account details -->
-  <div id="modalAccount" class="modal-backdrop hidden" role="presentation"><section class="modal-dialog modal-small" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle"><header class="modal-header"><div><span class="eyebrow">YOUR ACCOUNT</span><h2 id="accountModalTitle">Account details</h2></div><button class="modal-close" data-close="modalAccount" aria-label="Close">×</button></header><div class="modal-body form-layout"><label class="form-field">Full name<input id="accountNameInput" maxlength="70" /></label><label class="form-field">Email address<input id="accountEmailInput" type="email" disabled /></label><label class="form-field">Nepali phone number<div class="phone-field modal-phone"><span>+977</span><input id="accountPhoneInput" type="tel" inputmode="numeric" maxlength="10" /></div></label><button id="btnSaveAccount" class="button button-primary full-span">Save account details</button><p class="field-hint full-span">Email address cannot be changed from this screen.</p></div></section></div>
+  <div id="modalAccount" class="modal-backdrop hidden" role="presentation"><section class="modal-dialog modal-small" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle"><header class="modal-header"><div><span class="eyebrow">YOUR ACCOUNT</span><h2 id="accountModalTitle">Account details</h2></div><button class="modal-close" data-close="modalAccount" aria-label="Close">×</button></header><div class="modal-body form-layout"><div class="profile-editor"><img id="accountPhotoPreview" alt="Profile photo" /><div><strong>Profile photo</strong><small>Use a clear photo so other members can recognise you.</small><div class="photo-uploader-actions"><button id="btnChooseAvatar" class="button button-outline button-small" type="button">Choose photo</button><button id="btnCaptureAvatar" class="button button-outline button-small" type="button">Take photo</button><input id="avatarPhotoInput" class="hidden" type="file" accept="image/*" /></div></div></div><div id="avatarUploadProgress" class="upload-progress-panel hidden" role="status" aria-live="polite"><div class="upload-progress-copy"><strong id="avatarUploadProgressTitle">Preparing profile photo</strong><span id="avatarUploadProgressPercent">0%</span></div><div id="avatarUploadProgressTrack" class="upload-progress-track" role="progressbar" aria-label="Profile photo upload progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="avatarUploadProgressBar"></span></div><small id="avatarUploadProgressDetail">Preparing your photo…</small></div><label class="form-field">Full name<input id="accountNameInput" maxlength="70" /></label><label class="form-field">Email address<input id="accountEmailInput" type="email" disabled /></label><label class="form-field">Nepali phone number<div class="phone-field modal-phone"><span>+977</span><input id="accountPhoneInput" type="tel" inputmode="numeric" maxlength="10" /></div></label><label class="form-field">About you<textarea id="accountBioInput" rows="3" maxlength="280" placeholder="A little introduction for other Dera members"></textarea></label><button id="btnSaveAccount" class="button button-primary full-span">Save profile</button><p class="field-hint full-span">Email address cannot be changed from this screen.</p></div></section></div>
 
-  <script src="app.js"></script>
+
+  <div id="modalImageViewer" class="modal-backdrop image-viewer-backdrop hidden" role="presentation"><section class="image-viewer-dialog" role="dialog" aria-modal="true" aria-label="Property photograph"><button class="image-viewer-close" type="button" data-close="modalImageViewer" aria-label="Close image">×</button><img id="imageViewerPhoto" alt="Property photograph" /></section></div>
+  <div id="modalPublicProfile" class="modal-backdrop hidden" role="presentation"><section class="modal-dialog modal-small" role="dialog" aria-modal="true" aria-labelledby="publicProfileTitle"><header class="modal-header"><div><span class="eyebrow">DERA MEMBER</span><h2 id="publicProfileTitle">Member profile</h2></div><button class="modal-close" data-close="modalPublicProfile" aria-label="Close">×</button></header><div id="publicProfileBody" class="modal-body"></div></section></div>
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

@@ -1,3 +1,14 @@
+import { Capacitor, SystemBars, SystemBarsStyle } from "@capacitor/core";
+import { App } from "@capacitor/app";
+import { Browser } from "@capacitor/browser";
+import { Camera, CameraResultType, CameraSource } from "@capacitor/camera";
+import { Geolocation } from "@capacitor/geolocation";
+import { Haptics, ImpactStyle, NotificationType } from "@capacitor/haptics";
+import { PushNotifications } from "@capacitor/push-notifications";
+import { Share } from "@capacitor/share";
+import { Keyboard } from "@capacitor/keyboard";
+import { APP_CONFIG } from "./app-config.js";
+
 /* Dera Nepal — client application
  * All marketplace records are stored below /dera-nepal in Firebase Realtime Database.
  * This version intentionally does not use Firebase Authentication, as requested.
@@ -17,7 +28,13 @@ const DB_ROOT = `${firebaseConfig.databaseURL.replace(/\/$/, "")}/dera-nepal`;
 const ADMIN_EMAIL = "koirala57111@gmail.com";
 const SESSION_KEY = "dera_nepal_session_v1";
 const PBKDF2_ITERATIONS = 210000;
-const REFRESH_INTERVAL_MS = 20000;
+const REFRESH_INTERVAL_MS = 45000;
+const IMG_BB_API_KEY = APP_CONFIG.imgbbApiKey;
+const NEARBY_CITIES = [
+  "Kathmandu", "Lalitpur", "Bhaktapur", "Pokhara", "Bharatpur", "Chitwan", "Biratnagar", "Itahari", "Dharan", "Janakpur", "Birgunj", "Hetauda", "Butwal", "Bhairahawa", "Nepalgunj", "Dhangadhi", "Mahendranagar", "Tulsipur", "Ghorahi", "Gorkha", "Damak", "Birtamod", "Lahan", "Rajbiraj", "Kirtipur", "Madhyapur Thimi", "Banepa", "Dhulikhel", "Panauti", "Other"
+];
+const DEVICE_KEY = "dera_nepal_device_key_v1";
+const NOTIFICATION_CHANNEL = "dera_updates";
 
 const state = {
   currentUser: null,
@@ -25,6 +42,21 @@ const state = {
   requests: [],
   users: [],
   notifications: [],
+  favorites: [],
+  reports: [],
+  messagesByRequest: {},
+  nearbyPosition: null,
+  nearbyRadius: 10,
+  liveListeners: [],
+  activeMessageUnsubscribe: null,
+  pushListenersReady: false,
+  pushDeviceKey: "",
+  pendingAppUrl: "",
+  pendingPhotos: [],
+  editingImages: [],
+  coverPhotoKey: "",
+  pendingAvatar: null,
+  actionLocks: new Set(),
   notificationsHydrated: false,
   initialLoadComplete: false,
   dataLoadError: false,
@@ -39,6 +71,10 @@ const state = {
 let authMode = "signin";
 let editingListingId = null;
 let toastTimer = null;
+let liveRefreshTimer = null;
+let uploadBusy = false;
+let nativeAppListenersBound = false;
+let hapticsBound = false;
 
 const $ = (id) => document.getElementById(id);
 const isAdmin = () => Boolean(state.currentUser && state.currentUser.role === "admin");
@@ -76,6 +112,94 @@ function formatDate(timestamp) {
   return new Date(Number(timestamp)).toLocaleDateString("en-GB", {
     day: "numeric", month: "short", year: "numeric"
   });
+}
+
+function listingImages(listing) {
+  const images = Array.isArray(listing?.images) ? listing.images : (Array.isArray(listing?.gallery) ? listing.gallery : []);
+  return images.map((image) => typeof image === "string" ? { url: image, thumb: image } : image).filter((image) => image?.url);
+}
+
+function publicImageMetadata(photo) {
+  if (!photo || typeof photo !== "object") return photo;
+  const { deleteUrl, ...publicFields } = photo;
+  return publicFields;
+}
+
+function imageDeleteKey(photo, index) {
+  return String(photo?.id || `image-${index}`);
+}
+
+function isNative() {
+  try { return Capacitor.isNativePlatform(); } catch (_) { return false; }
+}
+
+function getDeviceKey() {
+  let key = localStorage.getItem(DEVICE_KEY);
+  if (!key) {
+    key = randomId("device");
+    localStorage.setItem(DEVICE_KEY, key);
+  }
+  return key;
+}
+
+function haversineKm(a, b) {
+  const toRad = (degrees) => degrees * Math.PI / 180;
+  const dLat = toRad(Number(b.latitude) - Number(a.latitude));
+  const dLng = toRad(Number(b.longitude) - Number(a.longitude));
+  const lat1 = toRad(Number(a.latitude));
+  const lat2 = toRad(Number(b.latitude));
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
+  return 6371 * 2 * Math.asin(Math.sqrt(h));
+}
+
+function listingDistance(listing) {
+  if (!state.nearbyPosition || !Number.isFinite(Number(listing.latitude)) || !Number.isFinite(Number(listing.longitude))) return null;
+  return haversineKm(state.nearbyPosition, { latitude: listing.latitude, longitude: listing.longitude });
+}
+
+function formatDistance(distance) {
+  if (!Number.isFinite(distance)) return "";
+  return distance < 1 ? `${Math.round(distance * 1000)} m away` : `${distance.toFixed(distance < 10 ? 1 : 0)} km away`;
+}
+
+function getBrowserOrNativePosition() {
+  if (isNative()) {
+    return Geolocation.getCurrentPosition({ enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 });
+  }
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) return reject(new Error("Location is not available on this device."));
+    navigator.geolocation.getCurrentPosition(
+      (position) => resolve({ coords: position.coords }),
+      (error) => reject(new Error(error.message || "Could not get your location.")),
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
+    );
+  });
+}
+
+function setUploadProgress(percent, title, detail) {
+  const panel = $("uploadProgressPanel");
+  if (!panel) return;
+  panel.classList.remove("hidden");
+  const safePercent = Math.max(0, Math.min(100, Math.round(percent)));
+  $("uploadProgressTitle").textContent = title || "Uploading photographs";
+  $("uploadProgressPercent").textContent = `${safePercent}%`;
+  $("uploadProgressBar").style.width = `${safePercent}%`;
+  $("uploadProgressTrack")?.setAttribute("aria-valuenow", String(safePercent));
+  $("uploadProgressDetail").textContent = detail || "Preparing your photographs…";
+}
+
+function hideUploadProgress() {
+  $("uploadProgressPanel")?.classList.add("hidden");
+}
+
+function createObjectUrl(file) {
+  try { return URL.createObjectURL(file); } catch (_) { return ""; }
+}
+
+async function openExternalUrl(url) {
+  if (!url || !/^https:\/\//i.test(url)) return;
+  if (isNative()) await Browser.open({ url });
+  else window.open(url, "_blank", "noopener,noreferrer");
 }
 
 function phoneIsNepali(value) {
@@ -201,6 +325,174 @@ async function createNotification(uid, details) {
   }
 }
 
+/* -------------------- Native push notifications -------------------- */
+async function handleAppUrl(url) {
+  if (!url) return;
+  if (!currentUid()) {
+    state.pendingAppUrl = url;
+    return;
+  }
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "deranepal:") return;
+    const listingId = parsed.hostname === "listing" ? parsed.pathname.replace(/^\//, "") : "";
+    if (!listingId || !currentUid()) return;
+    await refreshData(true);
+    navigateTo("explore");
+    state.pendingAppUrl = "";
+    openListingDetails(decodeURIComponent(listingId));
+  } catch (error) {
+    console.warn("Could not open Dera Nepal deep link:", error);
+  }
+}
+
+async function shareListing(listingId) {
+  const listing = state.listings.find((item) => item.id === listingId);
+  if (!listing) return;
+  const deepLink = `deranepal://listing/${encodeURIComponent(listing.id)}`;
+  const text = `${listing.title || "Rental space"}\n${npr(listing.rent)} / month\n${listing.location || "Area not specified"}, ${listing.city || "Nepal"}\n\nOpen this space in Dera Nepal: ${deepLink}`;
+  await Share.share({ title: listing.title || "Dera Nepal rental space", text, url: deepLink, dialogTitle: "Share this space" });
+}
+
+async function handlePushNavigation(data = {}) {
+  await refreshData(true);
+  if (data.view === "host" || data.view === "activity" || data.view === "saved" || data.view === "explore" || data.view === "admin") {
+    navigateTo(data.view);
+  }
+  if (data.entityType === "request" && data.entityId) openWorkflow(data.entityId, "Member");
+  if (data.entityType === "listing" && data.entityId) openListingDetails(data.entityId);
+  if (data.notificationId) await markNotificationRead(data.notificationId);
+}
+
+async function registerNativePush() {
+  if (!isNative() || !currentUid() || state.pushListenersReady) return;
+  const platform = Capacitor.getPlatform();
+  const configured = platform === "android" ? APP_CONFIG.pushAndroidConfigured : APP_CONFIG.pushIOSConfigured;
+  if (!configured) {
+    console.info(`Dera Nepal push is waiting for the ${platform} Firebase client configuration.`);
+    return;
+  }
+  const registeringUid = currentUid();
+  state.pushDeviceKey = getDeviceKey();
+  const registeringDeviceKey = state.pushDeviceKey;
+  try {
+    await PushNotifications.addListener("registration", async (token) => {
+      if (currentUid() !== registeringUid) return;
+      try {
+        const registeredDevices = await rtdbGet(`deviceTokens/${registeringUid}`).catch(() => ({}));
+        const duplicateKeys = Object.entries(registeredDevices || {})
+          .filter(([key, device]) => key !== registeringDeviceKey && device?.token === token.value)
+          .map(([key]) => key);
+        if (duplicateKeys.length) {
+          const removals = Object.fromEntries(duplicateKeys.map((key) => [key, null]));
+          await rtdbPatch(`deviceTokens/${registeringUid}`, removals);
+        }
+        await rtdbPut(`deviceTokens/${registeringUid}/${registeringDeviceKey}`, {
+          token: token.value,
+          platform: Capacitor.getPlatform(),
+          deviceKey: registeringDeviceKey,
+          updatedAt: Date.now(),
+          appVersion: "1.2.1"
+        });
+        setSyncStatus(true, "Push enabled");
+      } catch (error) {
+        console.warn("Could not save push token:", error);
+      }
+    });
+    await PushNotifications.addListener("registrationError", (error) => {
+      console.warn("Dera Nepal push registration:", error);
+      showToast("Push notifications could not register on this device yet.", true);
+    });
+    await PushNotifications.addListener("pushNotificationReceived", async (notification) => {
+      try { await Haptics.notification({ type: NotificationType.Success }); } catch (_) {}
+      if (notification?.title) showToast(notification.title);
+      await loadNotifications();
+    });
+    await PushNotifications.addListener("pushNotificationActionPerformed", (action) => {
+      const data = action?.notification?.data || {};
+      void handlePushNavigation(data);
+    });
+    state.pushListenersReady = true;
+
+    const permission = await PushNotifications.checkPermissions();
+    const status = permission.receive === "granted" ? permission : await PushNotifications.requestPermissions();
+    if (status.receive !== "granted") {
+      showToast("Notifications are off. You can enable them in your phone settings.");
+      return;
+    }
+    if (Capacitor.getPlatform() === "android") {
+      await PushNotifications.createChannel({
+        id: NOTIFICATION_CHANNEL,
+        name: "Dera Nepal updates",
+        description: "Rental requests, messages and property updates",
+        importance: 4,
+        vibration: true,
+        lights: true
+      });
+    }
+    await PushNotifications.register();
+  } catch (error) {
+    console.warn("Dera Nepal native push is not configured:", error);
+    showToast("Push setup is not complete for this app build.");
+  }
+}
+
+async function unregisterCurrentPushDevice() {
+  if (!isNative() || !currentUid()) return;
+  const key = state.pushDeviceKey || getDeviceKey();
+  try { await rtdbDelete(`deviceTokens/${currentUid()}/${key}`); } catch (_) {}
+  try { await PushNotifications.unregister(); } catch (_) {}
+  try { await PushNotifications.removeAllListeners(); } catch (_) {}
+  state.pushListenersReady = false;
+  state.pushDeviceKey = "";
+}
+
+function bindNativeAppExperience() {
+  if (!isNative() || nativeAppListenersBound) return;
+  nativeAppListenersBound = true;
+  // Capacitor 9 SystemBars works with Android edge-to-edge insets. CSS safe-area
+  // variables are supplied by capacitor.config.json (SystemBars.insetsHandling=css).
+  void SystemBars.setStyle({ style: SystemBarsStyle.Light }).catch(() => {});
+  Keyboard.addListener("keyboardDidShow", ({ keyboardHeight }) => {
+    document.body.classList.add("keyboard-open");
+    if (Number.isFinite(Number(keyboardHeight))) {
+      document.documentElement.style.setProperty("--keyboard-height", `${Number(keyboardHeight)}px`);
+    }
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement) {
+      setTimeout(() => focused.scrollIntoView({ block: "nearest", behavior: "smooth" }), 120);
+    }
+  });
+  Keyboard.addListener("keyboardDidHide", () => {
+    document.body.classList.remove("keyboard-open");
+    document.documentElement.style.removeProperty("--keyboard-height");
+  });
+  App.addListener("backButton", ({ canGoBack }) => {
+    const openModalNode = document.querySelector(".modal-backdrop:not(.hidden)");
+    if (openModalNode) {
+      closeModal(openModalNode.id);
+      return;
+    }
+    if (!$("notificationPanel").classList.contains("hidden")) {
+      closeNotificationPanel();
+      return;
+    }
+    if (state.activeView !== "explore") {
+      navigateTo("explore");
+      return;
+    }
+    if (canGoBack) window.history.back();
+    else void App.minimizeApp().catch(() => {});
+  });
+  App.addListener("appStateChange", ({ isActive }) => {
+    if (isActive && currentUid()) refreshData(true);
+  });
+  App.addListener("appUrlOpen", ({ url }) => { void handleAppUrl(url); });
+  void App.getLaunchUrl().then((result) => {
+    if (result?.url) void handleAppUrl(result.url);
+  }).catch(() => {});
+}
+
 function closeNotificationPanel() {
   const panel = $("notificationPanel");
   if (!panel) return;
@@ -289,6 +581,155 @@ async function rtdbDelete(path) {
   setSyncStatus(true, "Live data");
 }
 
+/* -------------------- Realtime Database streams -------------------- */
+function rtdbListen(path, onChange, onError = () => {}) {
+  if (typeof EventSource === "undefined") return () => {};
+  const url = `${DB_ROOT}/${path}.json`;
+  const source = new EventSource(url);
+  const handle = (event) => {
+    try {
+      const payload = JSON.parse(event.data || "{}");
+      onChange(event.type, payload?.data, payload?.path || "/");
+    } catch (error) {
+      console.warn("Dera Nepal live update could not be parsed:", error);
+    }
+  };
+  ["put", "patch"].forEach((eventName) => source.addEventListener(eventName, handle));
+  source.addEventListener("cancel", () => onError(new Error("Database stream permission was denied.")));
+  source.addEventListener("auth_revoked", () => onError(new Error("Database stream authentication expired.")));
+  source.onerror = () => {
+    setSyncStatus(false, "Reconnecting…");
+    onError(new Error("Live connection interrupted. Reconnecting…"));
+  };
+  return () => source.close();
+}
+
+function stopLiveSync() {
+  state.liveListeners.forEach((unsubscribe) => { try { unsubscribe(); } catch (_) {} });
+  state.liveListeners = [];
+  if (state.activeMessageUnsubscribe) state.activeMessageUnsubscribe();
+  state.activeMessageUnsubscribe = null;
+}
+
+function startLiveSync() {
+  stopLiveSync();
+  if (!currentUid() || typeof EventSource === "undefined") return;
+  const refresh = () => {
+    clearTimeout(liveRefreshTimer);
+    liveRefreshTimer = setTimeout(() => refreshData(true), 220);
+  };
+  state.liveListeners.push(rtdbListen("listings", refresh, () => {}));
+  state.liveListeners.push(rtdbListen("requests", refresh, () => {}));
+  state.liveListeners.push(rtdbListen(`notifications/${currentUid()}`, () => loadNotifications(), () => {}));
+  state.liveListeners.push(rtdbListen(`favorites/${currentUid()}`, (_type, data) => {
+    state.favorites = Object.keys(data || {}).filter((key) => Boolean(data[key]));
+    if (state.activeView === "saved") renderSaved();
+    if (state.activeView === "explore") renderExplore();
+  }, () => {}));
+  state.liveListeners.push(rtdbListen(`users/${currentUid()}`, async (_type, profile) => {
+    if (!profile) return;
+    if (profile.status === "disabled") {
+      await signOut("This account is no longer active.");
+      return;
+    }
+    state.currentUser = profile;
+    updateAccountUI();
+  }, () => {}));
+}
+
+/* -------------------- ImgBB image uploads -------------------- */
+function imageToFile(blob, filename) {
+  return new File([blob], filename || `dera-${Date.now()}.jpg`, { type: blob.type || "image/jpeg", lastModified: Date.now() });
+}
+
+async function optimiseImage(file, maxDimension = 2048, quality = 0.86) {
+  if (!(file instanceof Blob)) throw new Error("The selected image could not be read.");
+  if (file.size > APP_CONFIG.imgbbMaxBytes) throw new Error(`${file.name || "This image"} is larger than ImgBB's 32 MB upload limit.`);
+  if (file.type === "image/gif" || file.size < 1400 * 1024) return file;
+  try {
+    const bitmap = await createImageBitmap(file);
+    if (bitmap.width <= maxDimension && bitmap.height <= maxDimension && file.size < 4 * 1024 * 1024) {
+      bitmap.close?.();
+      return file;
+    }
+    const ratio = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bitmap.width * ratio);
+    canvas.height = Math.round(bitmap.height * ratio);
+    const ctx = canvas.getContext("2d", { alpha: false });
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close?.();
+    const compressed = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+    if (!compressed) return file;
+    return imageToFile(compressed, `${(file.name || "dera-photo").replace(/\.[^.]+$/, "")}.jpg`);
+  } catch (error) {
+    console.warn("Image optimisation skipped:", error);
+    return file;
+  }
+}
+
+function uploadToImgBB(file, onProgress = () => {}) {
+  return new Promise((resolve, reject) => {
+    if (!IMG_BB_API_KEY) return reject(new Error("Image uploads are not configured."));
+    if (!file || file.size > APP_CONFIG.imgbbMaxBytes) return reject(new Error("Image must be smaller than 32 MB."));
+    const xhr = new XMLHttpRequest();
+    const body = new FormData();
+    body.append("image", file, file.name || `dera-${Date.now()}.jpg`);
+    body.append("name", (file.name || "dera-property").replace(/\.[^.]+$/, "").slice(0, 80));
+    xhr.open("POST", `https://api.imgbb.com/1/upload?key=${encodeURIComponent(IMG_BB_API_KEY)}`);
+    xhr.timeout = 120000;
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress(event.loaded, event.total);
+    };
+    xhr.onerror = () => reject(new Error("Could not reach ImgBB. Check your internet connection and try again."));
+    xhr.ontimeout = () => reject(new Error("Image upload timed out. Please try again."));
+    xhr.onload = () => {
+      let result;
+      try { result = JSON.parse(xhr.responseText || "{}"); }
+      catch (_) { return reject(new Error("ImgBB returned an unreadable response.")); }
+      if (xhr.status < 200 || xhr.status >= 300 || !result.success || !result.data?.url) {
+        return reject(new Error(result.error?.message || `Image upload failed (${xhr.status}).`));
+      }
+      resolve({
+        id: result.data.id,
+        name: result.data.title || file.name || "Property photo",
+        url: result.data.display_url || result.data.url,
+        originalUrl: result.data.url,
+        thumb: result.data.thumb?.url || result.data.display_url || result.data.url,
+        viewerUrl: result.data.url_viewer || "",
+        deleteUrl: result.data.delete_url || "",
+        width: Number(result.data.width || 0),
+        height: Number(result.data.height || 0),
+        size: Number(result.data.size || file.size),
+        uploadedAt: Date.now()
+      });
+    };
+    xhr.send(body);
+  });
+}
+
+async function uploadImageBatch(items, progressPrefix = "Uploading photographs") {
+  const optimised = [];
+  for (const item of items) optimised.push(await optimiseImage(item.file || item, 2048, 0.86));
+  const totalBytes = optimised.reduce((sum, file) => sum + file.size, 0) || 1;
+  let completedBytes = 0;
+  const uploaded = [];
+  for (let index = 0; index < optimised.length; index += 1) {
+    const file = optimised[index];
+    const result = await uploadToImgBB(file, (loaded, total) => {
+      const currentTotal = total || file.size;
+      const percent = ((completedBytes + Math.min(loaded, currentTotal)) / totalBytes) * 100;
+      setUploadProgress(percent, progressPrefix, `Uploading photo ${index + 1} of ${optimised.length} · ${Math.round(percent)}%`);
+    });
+    result.localKey = items[index]?.id || "";
+    uploaded.push(result);
+    completedBytes += file.size;
+    setUploadProgress((completedBytes / totalBytes) * 100, progressPrefix, `${index + 1} of ${optimised.length} photographs uploaded`);
+  }
+  setUploadProgress(100, "Upload complete", `${uploaded.length} photograph${uploaded.length === 1 ? "" : "s"} uploaded successfully`);
+  return uploaded;
+}
+
 /* -------------------- Password hashing (no plaintext passwords) -------------------- */
 function bytesToBase64(bytes) {
   let binary = "";
@@ -327,12 +768,15 @@ function getSessionUid() {
 }
 
 function clearSession() {
+  stopLiveSync();
   localStorage.removeItem(SESSION_KEY);
   state.currentUser = null;
   state.listings = [];
   state.requests = [];
   state.users = [];
   state.notifications = [];
+  state.favorites = [];
+  state.messagesByRequest = {};
   state.notificationsHydrated = false;
   state.initialLoadComplete = false;
   state.dataLoadError = false;
@@ -471,7 +915,8 @@ function showAuth() {
   $("authForm").reset();
 }
 
-function signOut(message = "You have been signed out.") {
+async function signOut(message = "You have been signed out.") {
+  await unregisterCurrentPushDevice();
   clearSession();
   closeAllModals();
   showAuth();
@@ -489,7 +934,7 @@ async function restoreSession() {
   try {
     const profile = await rtdbGet(`users/${uid}`);
     if (!profile || profile.status === "disabled") {
-      signOut("Your saved session is no longer active. Please sign in again.");
+      await signOut("Your saved session is no longer active. Please sign in again.");
       return;
     }
     state.currentUser = profile;
@@ -508,31 +953,37 @@ async function enterApp() {
   document.querySelectorAll(".admin-nav").forEach((node) => node.classList.toggle("hidden", !isAdmin()));
   if (!state.initialLoadComplete) renderInitialSkeletons();
   await refreshData(false);
+  startLiveSync();
+  bindNativeAppExperience();
+  await registerNativePush();
   navigateTo("explore");
+  if (state.pendingAppUrl) void handleAppUrl(state.pendingAppUrl);
 }
 
 async function refreshData(silent = true) {
   if (!state.currentUser || state.refreshing) return;
   state.refreshing = true;
   try {
-    const requests = [rtdbGet("listings"), rtdbGet("requests")];
-    if (isAdmin()) requests.push(rtdbGet("users"));
+    const requests = [rtdbGet("listings"), rtdbGet("requests"), rtdbGet(`favorites/${currentUid()}`)];
+    if (isAdmin()) requests.push(rtdbGet("users"), rtdbGet("reports"));
     const result = await Promise.all(requests);
 
     state.listings = Object.values(result[0] || {}).filter(Boolean).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-    state.requests = Object.values(result[1] || {}).filter(Boolean).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-    if (isAdmin()) state.users = Object.values(result[2] || {}).filter(Boolean).map((user) => ({
+    state.requests = Object.values(result[1] || {}).filter(Boolean).sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+    state.favorites = Object.keys(result[2] || {}).filter((key) => Boolean(result[2][key]));
+    if (isAdmin()) state.users = Object.values(result[3] || {}).filter(Boolean).map((user) => ({
       ...user,
       uid: user.uid || user.userId || "",
       role: user.role || "member",
       status: user.status || "active",
       emailKey: user.emailKey || (user.email ? emailKey(user.email) : "")
     })).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    if (isAdmin()) state.reports = Object.values(result[4] || {}).filter(Boolean).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 
     // Recheck member state periodically so an administrator can disable access.
     const latestProfile = await rtdbGet(`users/${currentUid()}`);
     if (!latestProfile || latestProfile.status === "disabled") {
-      signOut("This account is no longer active.");
+      await signOut("This account is no longer active.");
       return;
     }
     state.currentUser = latestProfile;
@@ -578,13 +1029,22 @@ function updateAccountUI() {
   $("accountNameInput").value = user.name || "";
   $("accountEmailInput").value = user.email || "";
   $("accountPhoneInput").value = user.phone || "";
+  $("accountBioInput").value = user.bio || "";
+  const photoUrl = user.photo?.url || user.avatarUrl || "";
+  if (photoUrl) {
+    $("accountInitial").innerHTML = `<img src="${escapeHtml(photoUrl)}" alt="" />`;
+    $("accountPhotoPreview").src = photoUrl;
+  } else {
+    $("accountInitial").textContent = name.trim().charAt(0).toUpperCase() || "D";
+    $("accountPhotoPreview").src = "";
+  }
   $("listingContactPreview").textContent = `Your listing will show your name and contact number: ${name} · +977 ${user.phone || ""}`;
   renderNotifications();
 }
 
 /* -------------------- Navigation -------------------- */
 function navigateTo(view) {
-  if (!["explore", "activity", "host", "admin"].includes(view) || (view === "admin" && !isAdmin())) return;
+  if (!["explore", "saved", "activity", "host", "admin"].includes(view) || (view === "admin" && !isAdmin())) return;
   state.activeView = view;
   document.querySelectorAll(".view").forEach((panel) => {
     const active = panel.id === `view-${view}`;
@@ -600,6 +1060,7 @@ function navigateTo(view) {
   $("accountMenuButton").setAttribute("aria-expanded", "false");
   closeNotificationPanel();
   renderAll();
+  if (view === "saved") renderSaved();
   window.scrollTo({ top: 0, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
 }
 
@@ -637,6 +1098,10 @@ function listingCardHtml(item, context = "explore") {
   const canManage = isAdmin() || userOwns;
   const type = item.type || "Rental space";
   const status = item.status || "Available";
+  const images = listingImages(item);
+  const cover = images[0];
+  const favorite = state.favorites.includes(item.id);
+  const distance = listingDistance(item);
   const actions = [`<button class="button button-primary button-small" data-action="view-listing" data-id="${escapeHtml(item.id)}">View details <span aria-hidden="true">→</span></button>`];
   if (canManage) {
     actions.push(`<button class="button button-outline button-small" data-action="edit-listing" data-id="${escapeHtml(item.id)}">Edit</button>`);
@@ -645,13 +1110,20 @@ function listingCardHtml(item, context = "explore") {
   }
   const statusLabel = status === "Available" ? "Available" : status;
   const facts = [item.bathKitchen, item.water, item.parking].filter((value) => value && value !== "Not specified").slice(0, 3);
+  const photoMarkup = cover
+    ? `<img src="${escapeHtml(cover.thumb || cover.url)}" alt="${escapeHtml(item.title || "Property photograph")}" loading="lazy" />`
+    : `<div class="listing-photo-placeholder"><span>⌂</span><small>Photographs coming soon</small></div>`;
   return `
     <article class="listing-card">
-      <div class="listing-card-top"><span class="listing-kind">${escapeHtml(type)}</span><span class="status-pill ${getStatusClass(status)}">${escapeHtml(statusLabel)}</span></div>
-      <h3>${escapeHtml(item.title || "Untitled space")}</h3>
-      <p class="listing-location"><span class="location-mark">⌖</span>${escapeHtml(item.location || "Area not specified")}, ${escapeHtml(item.city || "Nepal")}</p>
+      <div class="listing-photo-frame" data-action="view-listing" data-id="${escapeHtml(item.id)}">
+        ${photoMarkup}
+        <span class="listing-photo-count">${images.length ? `${images.length} photo${images.length === 1 ? "" : "s"}` : "No photos"}</span>
+      </div>
+      <div class="listing-card-top"><span class="listing-kind">${escapeHtml(type)}</span><span class="status-pill ${getStatusClass(status)}">${escapeHtml(status === "Available" ? "Available" : statusLabel)}</span></div>
+      <div class="listing-title-row"><h3>${escapeHtml(item.title || "Untitled space")}</h3><button class="favorite-button ${favorite ? "is-saved" : ""}" type="button" aria-label="${favorite ? "Remove from saved" : "Save property"}" data-action="toggle-favorite" data-id="${escapeHtml(item.id)}">${favorite ? "♥" : "♡"}</button></div>
+      <p class="listing-location"><span class="location-mark">⌖</span>${escapeHtml(item.location || "Area not specified")}, ${escapeHtml(item.city || "Nepal")}${distance !== null ? `<span class="listing-distance">${formatDistance(distance)}</span>` : ""}</p>
       <div class="listing-facts">${facts.map((fact) => `<span class="listing-fact">${escapeHtml(fact)}</span>`).join("") || `<span class="listing-fact">Details available on request</span>`}</div>
-      <div class="listing-price-row"><div class="listing-price">${npr(item.rent)}<small>/ month</small></div><span class="listing-owner">${escapeHtml(item.ownerName || "Dera member")}</span></div>
+      <div class="listing-price-row"><div class="listing-price">${npr(item.rent)}<small>/ month</small></div><button class="listing-owner profile-link" type="button" data-action="open-profile" data-id="${escapeHtml(item.ownerId || "")}">${escapeHtml(item.ownerName || "Dera member")}</button></div>
       <div class="listing-actions ${canManage ? "listing-actions-manage" : ""}">${actions.join("")}</div>
     </article>`;
 }
@@ -670,24 +1142,111 @@ function renderExplore() {
   const query = $("searchQuery").value.trim().toLowerCase();
   const city = $("cityFilter").value;
   const maxBudget = Number($("budgetFilter").value);
-  const filtered = state.listings.filter((item) => {
+  state.nearbyRadius = Number($("nearbyRadius")?.value || state.nearbyRadius || 10);
+  let filtered = state.listings.filter((item) => {
     if (state.activeType !== "ALL" && item.type !== state.activeType) return false;
-    if (city !== "ALL" && item.city !== city) return false;
+    if (city !== "ALL" && String(item.city || "").toLowerCase() !== city.toLowerCase()) return false;
     if (Number(item.rent || 0) > maxBudget) return false;
     if (query) {
-      const searchable = `${item.title || ""} ${item.location || ""} ${item.city || ""} ${item.type || ""} ${item.preferredTenant || ""} ${item.description || ""}`.toLowerCase();
+      const searchable = `${item.title || ""} ${item.location || ""} ${item.city || ""} ${item.type || ""} ${item.preferredTenant || ""} ${item.description || ""} ${item.amenities || ""}`.toLowerCase();
       if (!searchable.includes(query)) return false;
+    }
+    if (state.nearbyPosition) {
+      const distance = listingDistance(item);
+      if (distance === null || distance > state.nearbyRadius) return false;
     }
     return true;
   });
-  $("listingCountTitle").textContent = filtered.length ? "Spaces worth a look" : "No matching spaces";
+  if (state.nearbyPosition) filtered.sort((a, b) => (listingDistance(a) ?? Infinity) - (listingDistance(b) ?? Infinity));
+  $("listingCountTitle").textContent = state.nearbyPosition ? `Spaces within ${state.nearbyRadius} km` : (filtered.length ? "Spaces worth a look" : "No matching spaces");
   $("listingCount").textContent = `${filtered.length} ${filtered.length === 1 ? "result" : "results"}`;
   $("listingsContainer").innerHTML = filtered.length
     ? filtered.map((item) => listingCardHtml(item)).join("")
-    : emptyStateHtml("Nothing matches those filters yet", "Try another area or budget, or clear your filters to see all current listings.", "Reset filters", "clear-filters");
+    : emptyStateHtml(
+      state.nearbyPosition ? "No nearby spaces yet" : "Nothing matches those filters yet",
+      state.nearbyPosition ? "Try a wider distance, or browse all of Nepal. Listings without a map location won't appear in nearby results." : "Try another area or budget, or clear your filters to see all current listings.",
+      state.nearbyPosition ? "Browse all places" : "Reset filters",
+      state.nearbyPosition ? "clear-nearby" : "clear-filters"
+    );
+}
+
+function renderSaved() {
+  const ids = new Set(state.favorites);
+  const saved = state.listings.filter((listing) => ids.has(listing.id));
+  $("savedCount").textContent = String(saved.length);
+  $("savedListingsContainer").innerHTML = saved.length
+    ? saved.map((item) => listingCardHtml(item, "saved")).join("")
+    : emptyStateHtml("Your shortlist starts here", "Save a property while exploring and it will be waiting here when you're ready to compare.", "Explore spaces", "go-explore", "♡");
+}
+
+async function toggleFavorite(listingId) {
+  if (!currentUid() || !listingId || state.actionLocks.has(`favorite:${listingId}`)) return;
+  const key = `favorite:${listingId}`;
+  state.actionLocks.add(key);
+  try {
+    if (state.favorites.includes(listingId)) {
+      await rtdbDelete(`favorites/${currentUid()}/${listingId}`);
+      state.favorites = state.favorites.filter((id) => id !== listingId);
+      showToast("Removed from your saved spaces.");
+    } else {
+      await rtdbPut(`favorites/${currentUid()}/${listingId}`, true);
+      state.favorites.push(listingId);
+      showToast("Saved to your spaces.");
+    }
+    renderExplore();
+    renderSaved();
+  } catch (error) { showToast(error.message || "Could not update saved spaces.", true); }
+  finally { state.actionLocks.delete(key); }
+}
+
+async function enableNearbySearch() {
+  const button = $("btnNearMe");
+  button.disabled = true;
+  button.classList.add("is-loading");
+  try {
+    const position = await getBrowserOrNativePosition();
+    state.nearbyPosition = {
+      latitude: Number(position.coords.latitude),
+      longitude: Number(position.coords.longitude)
+    };
+    state.nearbyRadius = Number($("nearbyRadius").value || 10);
+    $("nearbyStatus").textContent = `Showing properties near you · ${state.nearbyRadius} km`;
+    button.classList.add("is-active");
+    button.innerHTML = "⌖ Nearby is on";
+    renderExplore();
+    showToast("Nearby discovery is ready.");
+  } catch (error) {
+    showToast(error.message || "Could not access your location.", true);
+  } finally {
+    button.disabled = false;
+    button.classList.remove("is-loading");
+  }
+}
+
+async function captureListingLocation() {
+  const button = $("btnCaptureListingLocation");
+  if (button) { button.disabled = true; button.textContent = "Locating…"; }
+  try {
+    const position = await getBrowserOrNativePosition();
+    const latitude = Number(position.coords.latitude);
+    const longitude = Number(position.coords.longitude);
+    // Keep a coarse public pin (~100 m) rather than publishing precise device coordinates.
+    $("formNewListing").elements.latitude.value = latitude.toFixed(3);
+    $("formNewListing").elements.longitude.value = longitude.toFixed(3);
+    $("listingLocationStatus").textContent = `Approximate map location saved (${latitude.toFixed(3)}, ${longitude.toFixed(3)}). It will be used for nearby discovery.`;
+    showToast("Approximate property location added.");
+  } catch (error) {
+    showToast(error.message || "Could not get location.", true);
+  } finally {
+    if (button) { button.disabled = false; button.textContent = "Use current location"; }
+  }
 }
 
 function clearFilters() {
+  state.nearbyPosition = null;
+  $("nearbyStatus").textContent = "Explore places across Nepal";
+  $("btnNearMe").classList.remove("is-active");
+  $("btnNearMe").innerHTML = "⌖ Find near me";
   $("searchQuery").value = "";
   $("cityFilter").value = "ALL";
   $("budgetFilter").value = "99999999";
@@ -714,6 +1273,8 @@ function openListingDetails(listingId) {
       <p><span class="location-mark">⌖</span> ${escapeHtml(item.location || "Area not specified")}, ${escapeHtml(item.city || "Nepal")}</p>
       <div class="detail-price">${npr(item.rent)}<small>per month</small></div>
     </div>
+    <div class="detail-action-row"><button class="button button-outline button-small" data-action="share-listing" data-id="${escapeHtml(item.id)}">Share</button><button class="button button-outline button-small" data-action="toggle-favorite" data-id="${escapeHtml(item.id)}">${state.favorites.includes(item.id) ? "♥ Saved" : "♡ Save space"}</button>${item.latitude && item.longitude ? `<button class="button button-outline button-small" data-action="open-map" data-lat="${escapeHtml(item.latitude)}" data-lng="${escapeHtml(item.longitude)}">Open map</button>` : ""}${!isOwner ? `<button class="button button-outline button-small" data-action="report-listing" data-id="${escapeHtml(item.id)}">Report listing</button>` : ""}</div>
+    ${listingImages(item).length ? `<div class="detail-gallery">${listingImages(item).map((photo, index) => `<button type="button" class="detail-gallery-image" data-action="open-image" data-url="${escapeHtml(photo.url)}" aria-label="View photograph ${index + 1}"><img src="${escapeHtml(photo.thumb || photo.url)}" alt="${escapeHtml(item.title || "Property photo")} · photo ${index + 1}" loading="lazy" /></button>`).join("")}</div>` : `<div class="detail-gallery-empty">The host has not added property photographs yet.</div>`}
     <div class="detail-facts">
       <div class="detail-fact"><small>Security deposit</small><strong>${npr(item.deposit || 0)}</strong></div>
       <div class="detail-fact"><small>Bathroom / kitchen</small><strong>${escapeHtml(item.bathKitchen || "Not specified")}</strong></div>
@@ -725,7 +1286,7 @@ function openListingDetails(listingId) {
       <div class="detail-fact"><small>Suitable for</small><strong>${escapeHtml(item.preferredTenant || "Not specified")}</strong></div>
     </div>
     <p class="detail-description">${escapeHtml(item.description || "The host has not added a description yet.")}</p>
-    <div class="detail-host">Listed by <strong>${escapeHtml(item.ownerName || "Dera member")}</strong>${item.hostContact ? ` · ${escapeHtml(item.hostContact)}` : ""} · Added ${formatDate(item.createdAt)}</div>
+    <div class="detail-host">Listed by <button type="button" class="profile-link" data-action="open-profile" data-id="${escapeHtml(item.ownerId || "")}"><strong>${escapeHtml(item.ownerName || "Dera member")}</strong></button>${item.hostContact ? ` · ${escapeHtml(item.hostContact)}` : ""} · Added ${formatDate(item.createdAt)}</div>
     ${canApply ? `
       <h3 class="modal-section-title">Request a visit or apply</h3>
       <form id="formApplyRequest" class="form-stack">
@@ -878,31 +1439,250 @@ function renderHost() {
   setHostTab(state.hostTab);
 }
 
-/* -------------------- Listing create/edit and host controls -------------------- */
-function openListingForm(listingId = null) {
-  if (!state.currentUser) return;
-  editingListingId = listingId;
-  const form = $("formNewListing");
-  form.reset();
-  const listing = listingId ? state.listings.find((item) => item.id === listingId) : null;
-  if (listing && !(isAdmin() || listing.ownerId === currentUid())) {
-    showToast("You do not have permission to edit this listing.", true);
+/* -------------------- Native image selection and previews -------------------- */
+function addPendingPhoto(file) {
+  if (!file || !String(file.type || "").startsWith("image/")) return;
+  const existingCount = state.editingImages.length + state.pendingPhotos.length;
+  if (existingCount >= APP_CONFIG.maxListingPhotos) {
+    showToast(`A listing can have up to ${APP_CONFIG.maxListingPhotos} photographs.`, true);
     return;
   }
-  if (listing) {
-    Object.entries({
-      title: listing.title, type: listing.type, city: listing.city, location: listing.location,
-      rent: listing.rent, deposit: listing.deposit, floor: listing.floor, bathKitchen: listing.bathKitchen,
-      water: listing.water, parking: listing.parking, utilities: listing.utilities, rules: listing.rules,
-      preferredTenant: listing.preferredTenant, questions: (listing.questions || []).join("\n"), description: listing.description
-    }).forEach(([key, value]) => { if (form.elements[key]) form.elements[key].value = value ?? ""; });
-  } else {
-    form.elements.city.value = "Kathmandu";
+  if (file.size > APP_CONFIG.imgbbMaxBytes) {
+    showToast(`${file.name || "This photo"} is larger than 32 MB.`, true);
+    return;
   }
-  $("listingFormTitle").textContent = listing ? "Edit listing" : "List a space";
-  $("listingSubmitButton").innerHTML = listing ? "Save changes <span aria-hidden='true'>→</span>" : "Publish listing <span aria-hidden='true'>→</span>";
-  $("listingContactPreview").textContent = `Your listing will show your name and contact number: ${state.currentUser.name} · +977 ${state.currentUser.phone}`;
-  openModal("modalNewListing");
+  const previewUrl = createObjectUrl(file);
+  state.pendingPhotos.push({ id: randomId("pending-photo"), file, previewUrl, name: file.name || "Property photo" });
+  renderListingPhotoPreview();
+}
+
+function renderListingPhotoPreview() {
+  const gallery = $("listingPhotoPreview");
+  if (!gallery) return;
+  const existing = state.editingImages.map((photo, index) => ({
+    ...photo, source: "existing", index, key: `existing:${photo.id || photo.url || index}`
+  }));
+  const pending = state.pendingPhotos.map((photo, index) => ({
+    ...photo, source: "pending", index, key: `pending:${photo.id}`
+  }));
+  const photos = [...existing, ...pending];
+  if (!state.coverPhotoKey && photos.length) state.coverPhotoKey = photos[0].key;
+  const coverIndex = photos.findIndex((photo) => photo.key === state.coverPhotoKey);
+  const ordered = coverIndex > 0 ? [photos[coverIndex], ...photos.filter((_, index) => index !== coverIndex)] : photos;
+  $("photoCountLabel").textContent = `${photos.length} / ${APP_CONFIG.maxListingPhotos}`;
+  gallery.innerHTML = ordered.length ? ordered.map((photo, index) => `
+    <div class="photo-preview-item ${index === 0 ? "is-cover" : ""}">
+      <img src="${escapeHtml(photo.source === "existing" ? (photo.thumb || photo.url) : photo.previewUrl)}" alt="Property photograph ${index + 1}" />
+      ${index === 0 ? `<span class="photo-cover-label">Cover photo</span>` : ""}
+      <div class="photo-preview-actions">
+        <button type="button" data-action="set-photo-cover" data-photo-key="${escapeHtml(photo.key)}" ${index === 0 ? "disabled" : ""}>${index === 0 ? "Cover" : "Make cover"}</button>
+        <button type="button" data-action="remove-photo" data-source="${photo.source}" data-index="${photo.index}">Remove</button>
+        ${photo.source === "existing" && photo.deleteUrl ? `<button type="button" data-action="delete-imgbb-photo" data-index="${photo.index}">Delete on ImgBB</button>` : ""}
+      </div>
+    </div>`).join("") : `<div class="photo-preview-empty"><span>▧</span><strong>No photographs selected</strong><small>Add up to 10 photos of the actual space.</small></div>`;
+}
+
+function setCoverPhoto(photoKey) {
+  if (!photoKey || state.coverPhotoKey === photoKey) return;
+  state.coverPhotoKey = photoKey;
+  renderListingPhotoPreview();
+  void Haptics.impact({ style: ImpactStyle.Light }).catch(() => {});
+}
+
+function removeListingPhoto(source, index) {
+  if (source === "pending") {
+    const [removed] = state.pendingPhotos.splice(index, 1);
+    if (removed?.previewUrl) URL.revokeObjectURL(removed.previewUrl);
+  } else {
+    const removed = state.editingImages[index];
+    state.editingImages.splice(index, 1);
+    if (removed?.url) showToast("Photo removed from this listing. Use ‘Delete on ImgBB’ for remote deletion.");
+  }
+  const photos = [
+    ...state.editingImages.map((photo, i) => ({ key: `existing:${photo.id || photo.url || i}` })),
+    ...state.pendingPhotos.map((photo) => ({ key: `pending:${photo.id}` }))
+  ];
+  if (!photos.some((photo) => photo.key === state.coverPhotoKey)) state.coverPhotoKey = photos[0]?.key || "";
+  renderListingPhotoPreview();
+}
+
+async function deleteImgBBPhoto(index) {
+  const photo = state.editingImages[index];
+  if (!photo?.deleteUrl) return showToast("ImgBB did not return a deletion link for this photo.", true);
+  if (!window.confirm("Open ImgBB’s deletion link for this photo? This may permanently remove the remote image.")) return;
+  await openExternalUrl(photo.deleteUrl);
+  showToast("ImgBB deletion link opened. Confirm the deletion on ImgBB.");
+}
+
+async function chooseListingPhotos() {
+  if (isNative()) {
+    const result = await Camera.pickImages({ quality: 90, limit: Math.max(1, APP_CONFIG.maxListingPhotos - state.editingImages.length - state.pendingPhotos.length) });
+    for (const photo of result.photos || []) {
+      if (!photo.webPath) continue;
+      const response = await fetch(photo.webPath);
+      addPendingPhoto(imageToFile(await response.blob(), `dera-property-${Date.now()}-${state.pendingPhotos.length + 1}.jpg`));
+    }
+    return;
+  }
+  $("listingPhotosInput").click();
+}
+
+async function captureListingPhoto() {
+  const photo = await Camera.getPhoto({
+    quality: 90,
+    allowEditing: true,
+    resultType: CameraResultType.Uri,
+    source: CameraSource.Camera
+  });
+  if (!photo.webPath) throw new Error("The camera did not return a photograph.");
+  const response = await fetch(photo.webPath);
+  addPendingPhoto(imageToFile(await response.blob(), `dera-camera-${Date.now()}.jpg`));
+}
+
+async function uploadPendingListingPhotos() {
+  if (!state.pendingPhotos.length) return state.editingImages;
+  if (uploadBusy) throw new Error("A photo upload is already in progress.");
+  uploadBusy = true;
+  $("listingSubmitButton").disabled = true;
+  $("btnChooseListingPhotos").disabled = true;
+  $("btnCaptureListingPhoto").disabled = true;
+  try {
+    setUploadProgress(0, "Preparing your photographs", "Optimising images for a faster upload…");
+    const pendingSnapshot = [...state.pendingPhotos];
+    const prepared = [];
+    for (const item of pendingSnapshot) prepared.push({ item, file: await optimiseImage(item.file, 2048, 0.86) });
+    const totalBytes = prepared.reduce((sum, item) => sum + item.file.size, 0) || 1;
+    let completedBytes = 0;
+    const selectedCoverId = state.coverPhotoKey.startsWith("pending:") ? state.coverPhotoKey.slice("pending:".length) : "";
+
+    for (let index = 0; index < prepared.length; index += 1) {
+      const { item, file } = prepared[index];
+      const result = await uploadToImgBB(file, (loaded, total) => {
+        const transferFraction = total > 0 ? Math.max(0, Math.min(1, loaded / total)) : 0;
+        const uploadedBytes = file.size * transferFraction;
+        const percent = Math.round(((completedBytes + uploadedBytes) / totalBytes) * 100);
+        setUploadProgress(percent, "Uploading property photographs", `Photo ${index + 1} of ${prepared.length} · ${percent}% transferred`);
+      });
+      result.localKey = item.id;
+      const pendingIndex = state.pendingPhotos.findIndex((candidate) => candidate.id === item.id);
+      if (pendingIndex >= 0) state.pendingPhotos.splice(pendingIndex, 1);
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      if (item.id === selectedCoverId) state.editingImages.unshift(result);
+      else state.editingImages.push(result);
+      completedBytes += file.size;
+      setUploadProgress((completedBytes / totalBytes) * 100, "Uploading property photographs", `${index + 1} of ${prepared.length} photographs uploaded`);
+      state.coverPhotoKey = state.editingImages[0] ? `existing:${state.editingImages[0].id || state.editingImages[0].url || 0}` : "";
+      renderListingPhotoPreview();
+    }
+    setUploadProgress(100, "Upload complete", "Your photographs are ready to be saved with this listing.");
+    return state.editingImages;
+  } finally {
+    uploadBusy = false;
+    $("btnChooseListingPhotos").disabled = false;
+    $("btnCaptureListingPhoto").disabled = false;
+  }
+}
+
+async function uploadAvatar(file) {
+  if (!file || state.actionLocks.has("avatar-upload")) return;
+  const button = $("btnSaveAccount");
+  state.actionLocks.add("avatar-upload");
+  button.disabled = true;
+  $("btnChooseAvatar").disabled = true;
+  $("btnCaptureAvatar").disabled = true;
+  const panel = $("avatarUploadProgress");
+  panel?.classList.remove("hidden");
+  $("avatarUploadProgressTitle").textContent = "Preparing profile photo";
+  $("avatarUploadProgressPercent").textContent = "0%";
+  $("avatarUploadProgressBar").style.width = "0%";
+  $("avatarUploadProgressDetail").textContent = "Optimising the image for a faster upload…";
+  try {
+    const optimised = await optimiseImage(file, 1024, 0.84);
+    if (optimised.size > APP_CONFIG.maxProfilePhotoBytes) throw new Error("Profile photos must be smaller than 12 MB after optimisation.");
+    const result = await uploadToImgBB(optimised, (loaded, total) => {
+      const fraction = total > 0 ? Math.max(0, Math.min(1, loaded / total)) : 0;
+      const percent = Math.round(fraction * 100);
+      $("avatarUploadProgressTitle").textContent = "Uploading profile photo";
+      $("avatarUploadProgressPercent").textContent = `${percent}%`;
+      $("avatarUploadProgressBar").style.width = `${percent}%`;
+      $("avatarUploadProgressTrack")?.setAttribute("aria-valuenow", String(percent));
+      $("avatarUploadProgressDetail").textContent = "Uploading to ImgBB. Please keep Dera Nepal open until it finishes.";
+    });
+    state.pendingAvatar = result;
+    $("accountPhotoPreview").src = result.url;
+    $("avatarUploadProgressTitle").textContent = "Upload complete";
+    $("avatarUploadProgressPercent").textContent = "100%";
+    $("avatarUploadProgressBar").style.width = "100%";
+    $("avatarUploadProgressTrack")?.setAttribute("aria-valuenow", "100");
+    $("avatarUploadProgressDetail").textContent = "Uploaded to ImgBB. Save your profile to apply this photo.";
+    showToast("Profile photo uploaded. Save your profile to apply it.");
+  } catch (error) {
+    panel?.classList.add("hidden");
+    showToast(error.message || "Could not upload the profile photo.", true);
+  } finally {
+    state.actionLocks.delete("avatar-upload");
+    button.disabled = false;
+    $("btnChooseAvatar").disabled = state.actionLocks.has("avatar-picker");
+    $("btnCaptureAvatar").disabled = false;
+  }
+}
+
+/* -------------------- Listing create/edit and host controls -------------------- */
+async function openListingForm(listingId = null) {
+  if (!state.currentUser || state.actionLocks.has("listing-form-open")) return;
+  state.actionLocks.add("listing-form-open");
+  try {
+    editingListingId = listingId;
+    const form = $("formNewListing");
+    form.reset();
+    state.pendingPhotos.forEach((photo) => photo.previewUrl && URL.revokeObjectURL(photo.previewUrl));
+    state.pendingPhotos = [];
+    const listing = listingId ? state.listings.find((item) => item.id === listingId) : null;
+    if (listing && !(isAdmin() || listing.ownerId === currentUid())) {
+      showToast("You do not have permission to edit this listing.", true);
+      return;
+    }
+
+    state.editingImages = listing ? listingImages(listing).map((photo) => ({ ...photo })) : [];
+    if (listing) {
+      try {
+        const privateDeleteLinks = await rtdbGet(`imageDeleteLinks/${listing.ownerId || currentUid()}/${listing.id}`);
+        state.editingImages = state.editingImages.map((photo, index) => ({
+          ...photo,
+          // Old listings may still have this field on the listing record; migrate it on next save.
+          deleteUrl: privateDeleteLinks?.[imageDeleteKey(photo, index)] || photo.deleteUrl || ""
+        }));
+      } catch (error) {
+        console.warn("Could not load ImgBB deletion links for this listing:", error);
+      }
+    }
+    state.coverPhotoKey = state.editingImages[0]
+      ? `existing:${state.editingImages[0].id || state.editingImages[0].url || 0}`
+      : "";
+
+    if (listing) {
+      Object.entries({
+        title: listing.title, type: listing.type, city: listing.city, location: listing.location,
+        latitude: listing.latitude ?? "", longitude: listing.longitude ?? "",
+        rent: listing.rent, deposit: listing.deposit, floor: listing.floor, bathKitchen: listing.bathKitchen,
+        water: listing.water, parking: listing.parking, utilities: listing.utilities, rules: listing.rules,
+        preferredTenant: listing.preferredTenant, questions: (listing.questions || []).join("\n"), description: listing.description
+      }).forEach(([key, value]) => { if (form.elements[key]) form.elements[key].value = value ?? ""; });
+    } else {
+      form.elements.city.value = "Kathmandu";
+    }
+    $("listingLocationStatus").textContent = listing?.latitude && listing?.longitude
+      ? `Approximate map location saved (${listing.latitude}, ${listing.longitude}).`
+      : "Add an approximate map location to help people find spaces nearby.";
+    renderListingPhotoPreview();
+    hideUploadProgress();
+    $("listingFormTitle").textContent = listing ? "Edit listing" : "List a space";
+    $("listingSubmitButton").innerHTML = listing ? "Save changes <span aria-hidden='true'>→</span>" : "Publish listing <span aria-hidden='true'>→</span>";
+    $("listingContactPreview").textContent = `Your listing will show your name and contact number: ${state.currentUser.name} · +977 ${state.currentUser.phone}`;
+    openModal("modalNewListing");
+  } finally {
+    state.actionLocks.delete("listing-form-open");
+  }
 }
 
 async function submitListingForm(event) {
@@ -924,6 +1704,9 @@ async function submitListingForm(event) {
     type: fd.get("type"),
     city: fd.get("city"),
     location: String(fd.get("location") || "").trim(),
+    latitude: fd.get("latitude") ? Number(fd.get("latitude")) : null,
+    longitude: fd.get("longitude") ? Number(fd.get("longitude")) : null,
+    images: state.editingImages.map(publicImageMetadata),
     rent: Number(fd.get("rent")),
     deposit: Number(fd.get("deposit") || 0),
     floor: String(fd.get("floor") || "").trim() || "Not specified",
@@ -942,10 +1725,22 @@ async function submitListingForm(event) {
   };
 
   const button = $("listingSubmitButton");
+  if (button.dataset.processing === "true" || uploadBusy) return;
+  button.dataset.processing = "true";
   button.disabled = true;
-  button.textContent = "Saving…";
+  button.textContent = state.pendingPhotos.length ? "Uploading photos…" : "Saving…";
   try {
+    payload.images = (await uploadPendingListingPhotos()).map(publicImageMetadata);
+    payload.updatedAt = Date.now();
     await rtdbPut(`listings/${id}`, payload);
+    const deleteLinks = Object.fromEntries(state.editingImages
+      .map((photo, index) => [imageDeleteKey(photo, index), photo.deleteUrl])
+      .filter(([, deleteUrl]) => Boolean(deleteUrl)));
+    if (Object.keys(deleteLinks).length) {
+      await rtdbPut(`imageDeleteLinks/${payload.ownerId}/${id}`, deleteLinks);
+    } else {
+      await rtdbDelete(`imageDeleteLinks/${payload.ownerId}/${id}`).catch(() => {});
+    }
     const index = state.listings.findIndex((item) => item.id === id);
     if (index >= 0) state.listings[index] = payload;
     else state.listings.unshift(payload);
@@ -955,7 +1750,9 @@ async function submitListingForm(event) {
   } catch (error) {
     showToast(error.message || "Could not save this listing.", true);
   } finally {
+    hideUploadProgress();
     button.disabled = false;
+    button.dataset.processing = "false";
     button.innerHTML = existing ? "Save changes →" : "Publish listing →";
   }
 }
@@ -977,11 +1774,137 @@ async function deleteListing(listingId) {
   if (!listing || !(isAdmin() || listing.ownerId === currentUid())) return;
   if (!window.confirm(`Remove “${listing.title || "this listing"}” from Dera Nepal?`)) return;
   try {
-    await rtdbDelete(`listings/${listingId}`);
+    await Promise.all([
+      rtdbDelete(`listings/${listingId}`),
+      rtdbDelete(`imageDeleteLinks/${listing.ownerId}/${listingId}`).catch(() => {})
+    ]);
     state.listings = state.listings.filter((item) => item.id !== listingId);
     renderAll();
     showToast("Listing removed.");
   } catch (error) { showToast(error.message || "Could not remove listing.", true); }
+}
+
+/* -------------------- Member profiles and community safety -------------------- */
+async function openPublicProfile(uid) {
+  if (!uid) return;
+  try {
+    const cached = state.users.find((member) => member.uid === uid);
+    const profile = cached || await rtdbGet(`users/${uid}`);
+    if (!profile) throw new Error("This member profile is no longer available.");
+    const spaces = state.listings.filter((listing) => listing.ownerId === uid && listing.status === "Available");
+    const avatar = profile.photo?.url || profile.avatarUrl || "";
+    $("publicProfileTitle").textContent = profile.name || "Dera member";
+    $("publicProfileBody").innerHTML = `
+      <div class="public-profile-card">
+        ${avatar ? `<img class="public-profile-avatar" src="${escapeHtml(avatar)}" alt="${escapeHtml(profile.name || "Member")}" />` : `<div class="public-profile-avatar profile-avatar-placeholder">${escapeHtml((profile.name || "D").charAt(0).toUpperCase())}</div>`}
+        <h3>${escapeHtml(profile.name || "Dera member")}</h3>
+        <span class="profile-member-since">Member since ${formatDate(profile.createdAt)}</span>
+        ${profile.bio ? `<p>${escapeHtml(profile.bio)}</p>` : `<p>This member hasn't added an introduction yet.</p>`}
+        <div class="public-profile-stats"><div><strong>${spaces.length}</strong><small>Available spaces</small></div><div><strong>${spaces.length ? "Active" : "Member"}</strong><small>Marketplace status</small></div></div>
+      </div>
+      <div class="public-profile-listings"><h3>Available spaces</h3>${spaces.length ? spaces.map((listing) => listingCardHtml(listing)).join("") : `<p class="field-hint">No available listings from this member right now.</p>`}</div>`;
+    openModal("modalPublicProfile");
+  } catch (error) { showToast(error.message || "Could not open this profile.", true); }
+}
+
+async function reportListing(listingId) {
+  const listing = state.listings.find((item) => item.id === listingId);
+  if (!listing || !currentUid()) return;
+  const reason = window.prompt("Why are you reporting this listing? (e.g. misleading, duplicate, unavailable, inappropriate)");
+  if (!reason || !reason.trim()) return;
+  const reportId = randomId("rpt");
+  const report = {
+    id: reportId,
+    type: "listing",
+    entityId: listingId,
+    listingTitle: listing.title || "Rental space",
+    ownerId: listing.ownerId || "",
+    reporterId: currentUid(),
+    reporterName: state.currentUser.name,
+    reason: reason.trim().slice(0, 300),
+    status: "Open",
+    createdAt: Date.now()
+  };
+  try {
+    await rtdbPut(`reports/${reportId}`, report);
+    showToast("Thank you. Your report has been sent to the Dera Nepal team.");
+  } catch (error) { showToast(error.message || "Could not submit the report.", true); }
+}
+
+async function updateReport(reportId, status) {
+  if (!isAdmin()) return;
+  const report = state.reports.find((item) => item.id === reportId);
+  if (!report) return;
+  try {
+    await rtdbPatch(`reports/${reportId}`, { status, reviewedBy: currentUid(), reviewedAt: Date.now() });
+    report.status = status;
+    renderAdmin();
+    showToast(`Report marked ${status.toLowerCase()}.`);
+  } catch (error) { showToast(error.message || "Could not update report.", true); }
+}
+
+function renderAdminReports() {
+  $("adminReportsCount").textContent = String(state.reports.length);
+  $("adminReportsContainer").innerHTML = state.reports.length ? state.reports.map((report) => `
+    <article class="request-card report-card">
+      <div class="request-card-header"><div><span class="listing-kind">${escapeHtml(report.type || "Report")}</span><h3>${escapeHtml(report.listingTitle || "Member report")}</h3></div><span class="status-pill ${report.status === "Open" ? "status-pending" : ""}">${escapeHtml(report.status || "Open")}</span></div>
+      <p>${escapeHtml(report.reason || "No reason supplied")}</p>
+      <small class="field-hint">Reported by ${escapeHtml(report.reporterName || "Member")} · ${formatDate(report.createdAt)}</small>
+      <div class="request-card-footer"><button class="button button-outline button-small" data-action="view-listing" data-id="${escapeHtml(report.entityId || "")}">View listing</button><button class="button button-primary button-small" data-action="resolve-report" data-id="${escapeHtml(report.id)}">Resolve</button></div>
+    </article>`).join("") : emptyStateHtml("No reports to review", "Reports submitted by members will appear here.");
+}
+
+/* -------------------- Live one-to-one rental conversations -------------------- */
+function combinedMessages(request) {
+  const legacy = Array.isArray(request?.messages) ? request.messages : [];
+  const live = Object.values(state.messagesByRequest[request?.id] || {});
+  const merged = new Map();
+  [...legacy, ...live].forEach((message, index) => {
+    const id = message.id || `legacy-${message.createdAt || index}-${message.senderId || "member"}`;
+    merged.set(id, { ...message, id });
+  });
+  return [...merged.values()].sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
+}
+
+function renderMessageThread(request, shouldScroll = false) {
+  const thread = $("messageThread");
+  if (!thread || !request) return;
+  const oldScroll = thread.scrollTop;
+  const nearBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80;
+  const messages = combinedMessages(request);
+  thread.innerHTML = messages.length ? messages.map((message) => {
+    const own = message.senderId === currentUid();
+    const seen = own && message.readBy && message.readBy[request.seekerId === currentUid() ? request.listingOwnerId : request.seekerId];
+    return `<div class="message-bubble ${own ? "own" : ""}"><span class="message-meta">${escapeHtml(message.name || message.sender || "Member")} · ${new Date(Number(message.createdAt || Date.now())).toLocaleString([], { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}</span><span class="message-text">${escapeHtml(message.text || "")}</span>${own ? `<small class="message-receipt">${seen ? "Seen" : "Sent"}</small>` : ""}</div>`;
+  }).join("") : `<p class="field-hint">No messages yet. Send a note to start the conversation.</p>`;
+  if (shouldScroll || nearBottom) thread.scrollTop = thread.scrollHeight;
+  else thread.scrollTop = oldScroll;
+}
+
+async function markConversationRead(request) {
+  const recipient = currentUid();
+  const incoming = combinedMessages(request).filter((message) => message.senderId !== recipient && message.id && !message.id.startsWith("legacy-") && !message.readBy?.[recipient]);
+  await Promise.all(incoming.map((message) => rtdbPut(`messages/${request.id}/${message.id}/readBy/${recipient}`, true).catch(() => {})));
+}
+
+async function startConversationSync(requestId) {
+  if (state.activeMessageUnsubscribe) state.activeMessageUnsubscribe();
+  state.activeMessageUnsubscribe = null;
+  try {
+    const messages = await rtdbGet(`messages/${requestId}`);
+    state.messagesByRequest[requestId] = messages || {};
+    const request = state.requests.find((item) => item.id === requestId);
+    renderMessageThread(request, true);
+    if (request) void markConversationRead(request);
+  } catch (error) {
+    console.warn("Could not load the live conversation:", error);
+  }
+  state.activeMessageUnsubscribe = rtdbListen(`messages/${requestId}`, (_type, data) => {
+    state.messagesByRequest[requestId] = data || {};
+    const request = state.requests.find((item) => item.id === requestId);
+    renderMessageThread(request);
+    if (request && !$("modalWorkflow").classList.contains("hidden")) void markConversationRead(request);
+  }, () => {});
 }
 
 /* -------------------- Rental request workflow -------------------- */
@@ -1005,8 +1928,8 @@ function openWorkflow(requestId, actorRole) {
   const checklist = (request.checklist || []).map((item, index) => `
     <label class="checklist-row"><input type="checkbox" data-action="toggle-checklist" data-id="${escapeHtml(request.id)}" data-index="${index}" ${item.done ? "checked" : ""} ${role === "Seeker" ? "disabled" : ""} /><span>${escapeHtml(item.text)}</span></label>
   `).join("");
-  const messages = (request.messages || []).map((message) => `
-    <div class="message-bubble ${message.senderId === currentUid() ? "own" : ""}"><span class="message-meta">${escapeHtml(message.name || message.sender || "Member")} · ${message.createdAt ? formatDate(message.createdAt) : escapeHtml(message.time || "")}</span>${escapeHtml(message.text || "")}</div>
+  const messages = combinedMessages(request).map((message) => `
+    <div class="message-bubble ${message.senderId === currentUid() ? "own" : ""}"><span class="message-meta">${escapeHtml(message.name || message.sender || "Member")} · ${formatDate(message.createdAt)}</span><span class="message-text">${escapeHtml(message.text || "")}</span></div>
   `).join("");
   const adminActions = (role === "Host" || role === "Admin") ? `
     <div class="workflow-actions">
@@ -1044,6 +1967,7 @@ function openWorkflow(requestId, actorRole) {
   openModal("modalWorkflow");
   const thread = $("messageThread");
   if (thread) thread.scrollTop = thread.scrollHeight;
+  void startConversationSync(requestId);
 }
 
 async function patchRequest(requestId, changes) {
@@ -1134,25 +2058,51 @@ async function addChecklistItem(requestId) {
 async function sendWorkflowMessage(requestId) {
   const request = state.requests.find((item) => item.id === requestId);
   const input = $("chatMsgInput");
+  const button = document.querySelector(`[data-action="send-message"][data-id="${CSS.escape(requestId)}"]`);
   const text = input?.value.trim();
-  if (!request || !text) return;
+  if (!request || !text || state.actionLocks.has(`message:${requestId}`)) return;
   const allowed = isAdmin() || request.seekerId === currentUid() || request.listingOwnerId === currentUid() || state.listings.some((listing) => listing.id === request.listingId && listing.ownerId === currentUid());
   if (!allowed) return;
+  const lock = `message:${requestId}`;
+  state.actionLocks.add(lock);
+  if (input) input.disabled = true;
+  if (button) { button.disabled = true; button.textContent = "Sending…"; }
   try {
-    const messages = [...(request.messages || []), {
+    const messageId = randomId("msg");
+    const message = {
+      id: messageId,
+      requestId,
       sender: isAdmin() ? "Admin" : (request.seekerId === currentUid() ? "Seeker" : "Host"),
-      senderId: currentUid(), name: state.currentUser.name, text, createdAt: Date.now()
-    }];
-    await patchRequest(requestId, { messages });
+      senderId: currentUid(),
+      name: state.currentUser.name,
+      text: text.slice(0, 600),
+      createdAt: Date.now(),
+      readBy: { [currentUid()]: true }
+    };
+    await rtdbPut(`messages/${requestId}/${messageId}`, message);
+    input.value = "";
     const recipientUid = request.seekerId === currentUid() ? request.listingOwnerId : request.seekerId;
+    await rtdbPatch(`requests/${requestId}`, { lastMessage: text.slice(0, 120), lastMessageAt: message.createdAt, lastMessageBy: currentUid(), updatedAt: message.createdAt });
+    request.lastMessage = text.slice(0, 120);
+    request.lastMessageAt = message.createdAt;
+    request.updatedAt = message.createdAt;
     void createNotification(recipientUid, {
       title: "New message about a rental",
-      message: `${state.currentUser.name}: ${text}`,
+      message: `${state.currentUser.name}: ${text.slice(0, 160)}`,
       kind: "message", view: request.seekerId === currentUid() ? "host" : "activity",
       entityType: "request", entityId: requestId
     });
-    openWorkflow(requestId, isAdmin() ? "Admin" : (request.seekerId === currentUid() ? "Seeker" : "Host"));
+    if (!state.messagesByRequest[requestId]) state.messagesByRequest[requestId] = {};
+    state.messagesByRequest[requestId][messageId] = message;
+    renderMessageThread(request, true);
+    showToast("Message sent.");
   } catch (error) { showToast(error.message || "Could not send message.", true); }
+  finally {
+    state.actionLocks.delete(lock);
+    if (input) input.disabled = false;
+    if (button?.isConnected) { button.disabled = false; button.textContent = "Send"; }
+    input?.focus();
+  }
 }
 
 async function deleteRequest(requestId) {
@@ -1160,12 +2110,51 @@ async function deleteRequest(requestId) {
   const request = state.requests.find((item) => item.id === requestId);
   if (!request || !window.confirm("Permanently delete this rental request and its conversation?")) return;
   try {
-    await rtdbDelete(`requests/${requestId}`);
+    await Promise.all([rtdbDelete(`requests/${requestId}`), rtdbDelete(`messages/${requestId}`)]);
     state.requests = state.requests.filter((item) => item.id !== requestId);
     closeModal("modalWorkflow");
     renderAll();
     showToast("Rental request deleted.");
   } catch (error) { showToast(error.message || "Could not delete request.", true); }
+}
+
+async function sendAdminAnnouncement() {
+  if (!isAdmin() || state.actionLocks.has("admin-announcement")) return;
+  const title = $("adminAnnouncementTitle").value.trim().slice(0, 90);
+  const message = $("adminAnnouncementMessage").value.trim().slice(0, 220);
+  if (title.length < 3 || message.length < 5) return showToast("Add a clear title and message before sending.", true);
+  const button = $("btnSendAdminAnnouncement");
+  state.actionLocks.add("admin-announcement");
+  button.disabled = true;
+  button.textContent = "Sending announcement…";
+  try {
+    const recipients = state.users.filter((user) => user.uid && user.uid !== currentUid() && user.status !== "disabled");
+    if (!recipients.length) throw new Error("There are no other active members to notify yet.");
+    let sent = 0;
+    for (let offset = 0; offset < recipients.length; offset += 15) {
+      const batch = recipients.slice(offset, offset + 15);
+      await Promise.all(batch.map((user) => {
+        const notification = {
+          id: randomId("ntf"), title, message, kind: "announcement",
+          view: "explore", entityType: "announcement", entityId: "",
+          createdAt: Date.now(), read: false
+        };
+        return rtdbPut(`notifications/${user.uid}/${notification.id}`, notification);
+      }));
+      sent += batch.length;
+      const percent = Math.round((sent / recipients.length) * 100);
+      button.textContent = `Sending… ${percent}%`;
+    }
+    $("adminAnnouncementTitle").value = "";
+    $("adminAnnouncementMessage").value = "";
+    showToast(`Announcement added to ${sent} member inbox${sent === 1 ? "" : "es"}. Android/iOS push is sent when native FCM is configured.`);
+  } catch (error) {
+    showToast(error.message || "Could not send the announcement.", true);
+  } finally {
+    state.actionLocks.delete("admin-announcement");
+    button.disabled = false;
+    button.textContent = "Send announcement";
+  }
 }
 
 /* -------------------- Admin dashboard and member controls -------------------- */
@@ -1192,6 +2181,7 @@ function renderAdmin() {
     ? state.requests.map((request) => requestCardHtml(request, "Admin")).join("")
     : emptyStateHtml("No requests yet", "Rental applications and visit requests will appear here.");
   renderAdminUsers();
+  renderAdminReports();
   renderRecentActivity();
   setAdminTab(state.adminTab);
 }
@@ -1297,6 +2287,11 @@ async function updateDatabaseSummary() {
       ["credentials", "Password verifier records", Object.keys(root?.credentials || {}).length],
       ["listings", "Rental listing records", Object.keys(root?.listings || {}).length],
       ["requests", "Rental request records", Object.keys(root?.requests || {}).length],
+      ["messages", "Live conversation messages", Object.values(root?.messages || {}).reduce((n, value) => n + Object.keys(value || {}).length, 0)],
+      ["favorites", "Saved property records", Object.values(root?.favorites || {}).reduce((n, value) => n + Object.keys(value || {}).length, 0)],
+      ["notifications", "Member notifications", Object.values(root?.notifications || {}).reduce((n, value) => n + Object.keys(value || {}).length, 0)],
+      ["reports", "Community safety reports", Object.keys(root?.reports || {}).length],
+      ["deviceTokens", "Registered push devices", Object.values(root?.deviceTokens || {}).reduce((n, value) => n + Object.keys(value || {}).length, 0)],
       ["meta", "Application settings", Object.keys(root?.meta || {}).length]
     ];
     $("databaseContents").innerHTML = sections.map(([name, description, count]) => `<div class="database-node"><strong>/${name} <span style="float:right;color:var(--green)">${count}</span></strong><small>${description}</small></div>`).join("");
@@ -1339,25 +2334,50 @@ async function restoreDatabaseFile(file) {
 
 /* -------------------- Account profile -------------------- */
 async function saveAccountDetails() {
+  const button = $("btnSaveAccount");
+  if (button.disabled || state.actionLocks.has("profile-save")) return;
+  state.actionLocks.add("profile-save");
+  button.disabled = true;
+  button.textContent = "Saving profile…";
   const name = $("accountNameInput").value.trim();
   const phone = normalisePhone($("accountPhoneInput").value);
-  if (name.length < 2) return showToast("Please enter your full name.", true);
-  if (!phoneIsNepali(phone)) return showToast("Enter a valid 10-digit Nepali mobile number.", true);
+  const bio = $("accountBioInput").value.trim().slice(0, 280);
+  if (name.length < 2) {
+    state.actionLocks.delete("profile-save"); button.disabled = false; button.textContent = "Save profile";
+    return showToast("Please enter your full name.", true);
+  }
+  if (!phoneIsNepali(phone)) {
+    state.actionLocks.delete("profile-save"); button.disabled = false; button.textContent = "Save profile";
+    return showToast("Enter a valid 10-digit Nepali mobile number.", true);
+  }
   try {
-    await rtdbPatch(`users/${currentUid()}`, { name, phone, updatedAt: Date.now() });
-    state.currentUser.name = name;
-    state.currentUser.phone = phone;
-    // Keep the displayed contact details current on the member's own listings.
+    const patch = { name, phone, bio, updatedAt: Date.now() };
+    if (state.pendingAvatar) {
+      patch.photo = publicImageMetadata(state.pendingAvatar);
+      if (state.pendingAvatar.deleteUrl) {
+        await rtdbPut(`imageDeleteLinks/${currentUid()}/profile`, { deleteUrl: state.pendingAvatar.deleteUrl, imageId: state.pendingAvatar.id || "" });
+      }
+    }
+    await rtdbPatch(`users/${currentUid()}`, patch);
+    Object.assign(state.currentUser, patch);
     const owned = state.listings.filter((listing) => listing.ownerId === currentUid());
     await Promise.all(owned.map((listing) => rtdbPatch(`listings/${listing.id}`, {
-      ownerName: name, ownerPhone: phone, hostContact: `${name} · +977 ${phone}`, updatedAt: Date.now()
+      ownerName: name, ownerPhone: phone, updatedAt: Date.now()
     })));
-    owned.forEach((listing) => { listing.ownerName = name; listing.ownerPhone = phone; listing.hostContact = `${name} · +977 ${phone}`; });
+    owned.forEach((listing) => { listing.ownerName = name; listing.ownerPhone = phone; });
+    state.pendingAvatar = null;
     updateAccountUI();
     closeModal("modalAccount");
     renderAll();
-    showToast("Account details updated.");
-  } catch (error) { showToast(error.message || "Could not update account details.", true); }
+    showToast("Your profile has been updated.");
+  } catch (error) { showToast(error.message || "Could not update your profile.", true); }
+  finally { state.actionLocks.delete("profile-save"); button.disabled = false; button.textContent = "Save profile"; }
+}
+
+function openImageViewer(url) {
+  if (!url || !/^https:\/\//i.test(url)) return;
+  $("imageViewerPhoto").src = url;
+  openModal("modalImageViewer");
 }
 
 /* -------------------- Modal and action routing -------------------- */
@@ -1368,23 +2388,30 @@ function openModal(id) {
 
 function closeModal(id) {
   $(id)?.classList.add("hidden");
-  if (!["modalListingDetail", "modalNewListing", "modalWorkflow", "modalAccount"].some((modalId) => !$(modalId).classList.contains("hidden"))) {
+  if (!["modalListingDetail", "modalNewListing", "modalWorkflow", "modalAccount", "modalPublicProfile", "modalImageViewer"].some((modalId) => !$(modalId).classList.contains("hidden"))) {
     document.body.classList.remove("modal-open");
   }
-  if (id === "modalWorkflow") state.activeWorkflow = null;
+  if (id === "modalWorkflow") {
+    state.activeWorkflow = null;
+    if (state.activeMessageUnsubscribe) state.activeMessageUnsubscribe();
+    state.activeMessageUnsubscribe = null;
+  }
 }
 
 function closeAllModals() {
-  ["modalListingDetail", "modalNewListing", "modalWorkflow", "modalAccount"].forEach((id) => $(id).classList.add("hidden"));
+  ["modalListingDetail", "modalNewListing", "modalWorkflow", "modalAccount", "modalPublicProfile", "modalImageViewer"].forEach((id) => $(id).classList.add("hidden"));
   document.body.classList.remove("modal-open");
   state.activeWorkflow = null;
+  if (state.activeMessageUnsubscribe) state.activeMessageUnsubscribe();
+  state.activeMessageUnsubscribe = null;
 }
 
 async function handleAction(button) {
-  const { action, id, role, status, index } = button.dataset;
+  const { action, id, role, status, index, source, photoKey, lat, lng, url } = button.dataset;
+  if (button.disabled || button.getAttribute("aria-disabled") === "true") return;
   switch (action) {
     case "view-listing": openListingDetails(id); break;
-    case "edit-listing": openListingForm(id); break;
+    case "edit-listing": await openListingForm(id); break;
     case "toggle-listing": await toggleListingStatus(id); break;
     case "delete-listing": await deleteListing(id); break;
     case "open-workflow": openWorkflow(id, role); break;
@@ -1399,28 +2426,42 @@ async function handleAction(button) {
     case "delete-user": await deleteUser(id); break;
     case "clear-filters": clearFilters(); break;
     case "go-explore": navigateTo("explore"); break;
-    case "new-listing": openListingForm(); break;
+    case "new-listing": await openListingForm(); break;
     case "refresh-data":
       state.dataLoadError = false;
       renderInitialSkeletons();
       await refreshData(false);
       break;
     case "open-notification": await openNotification(id); break;
+    case "toggle-favorite": await toggleFavorite(id); break;
+    case "open-profile": await openPublicProfile(id); break;
+    case "report-listing": await reportListing(id); break;
+    case "resolve-report": await updateReport(id, "Resolved"); break;
+    case "clear-nearby": clearFilters(); break;
+    case "set-photo-cover": setCoverPhoto(photoKey); break;
+    case "remove-photo": removeListingPhoto(source, Number(index)); break;
+    case "delete-imgbb-photo": await deleteImgBBPhoto(Number(index)); break;
+    case "open-image": openImageViewer(url); break;
+    case "open-map": await openExternalUrl(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${lat},${lng}`)}`); break;
+    case "share-listing": await shareListing(id); break;
+    case "send-admin-announcement": await sendAdminAnnouncement(); break;
   }
 }
 
 /* -------------------- Event wiring -------------------- */
 function bindHapticFeedback() {
-  // Android Chrome/WebView supports the Vibration API on devices that allow haptics.
-  // Unsupported browsers (including iOS browsers) simply keep the visual press feedback.
-  if (typeof navigator.vibrate !== "function") return;
-
+  if (hapticsBound) return;
+  hapticsBound = true;
   document.addEventListener("pointerdown", (event) => {
     if (event.pointerType === "mouse" || event.button !== 0) return;
     const origin = event.target instanceof Element ? event.target : event.target?.parentElement;
-    const target = origin?.closest("button, a[href], [role=\"button\"], select, input[type=\"checkbox\"]");
+    const target = origin?.closest("button, a[href], [role='button'], select, input[type=checkbox]");
     if (!target || target.disabled || target.getAttribute("aria-disabled") === "true") return;
-    try { navigator.vibrate(8); } catch (_) { /* Haptics are an optional enhancement. */ }
+    if (isNative()) {
+      void Haptics.impact({ style: ImpactStyle.Light }).catch(() => {});
+    } else if (typeof navigator.vibrate === "function") {
+      try { navigator.vibrate(7); } catch (_) { /* Optional browser haptics. */ }
+    }
   }, { capture: true, passive: true });
 }
 
@@ -1450,10 +2491,71 @@ function bindEvents() {
     $(id).addEventListener("input", renderExplore);
     $(id).addEventListener("change", renderExplore);
   });
+  $("nearbyRadius").addEventListener("change", () => {
+    state.nearbyRadius = Number($("nearbyRadius").value || 10);
+    if (state.nearbyPosition) {
+      $("nearbyStatus").textContent = `Showing properties near you · ${state.nearbyRadius} km`;
+      renderExplore();
+    }
+  });
+  $("btnNearMe").addEventListener("click", () => enableNearbySearch());
   $("btnClearFilters").addEventListener("click", clearFilters);
   $("btnExploreList").addEventListener("click", () => { navigateTo("host"); openListingForm(); });
   $("btnOpenNewListing").addEventListener("click", () => openListingForm());
+  $("btnCaptureListingLocation").addEventListener("click", () => captureListingLocation());
   $("formNewListing").addEventListener("submit", submitListingForm);
+  $("btnChooseListingPhotos").addEventListener("click", async () => {
+    if (uploadBusy || state.actionLocks.has("listing-photo-picker")) return;
+    state.actionLocks.add("listing-photo-picker");
+    $("btnChooseListingPhotos").disabled = true;
+    try { await chooseListingPhotos(); }
+    catch (error) { showToast(error.message || "Could not open your photo library.", true); }
+    finally { state.actionLocks.delete("listing-photo-picker"); $("btnChooseListingPhotos").disabled = uploadBusy; }
+  });
+  $("btnCaptureListingPhoto").addEventListener("click", async () => {
+    if (uploadBusy || state.actionLocks.has("listing-camera")) return;
+    state.actionLocks.add("listing-camera");
+    $("btnCaptureListingPhoto").disabled = true;
+    try { await captureListingPhoto(); }
+    catch (error) { showToast(error.message || "Could not open the camera.", true); }
+    finally { state.actionLocks.delete("listing-camera"); $("btnCaptureListingPhoto").disabled = uploadBusy; }
+  });
+  $("listingPhotosInput").addEventListener("change", (event) => {
+    Array.from(event.target.files || []).forEach(addPendingPhoto);
+    event.target.value = "";
+  });
+  $("btnChooseAvatar").addEventListener("click", () => {
+    if (state.actionLocks.has("avatar-picker") || state.actionLocks.has("avatar-upload")) return;
+    state.actionLocks.add("avatar-picker");
+    $("btnChooseAvatar").disabled = true;
+    $("avatarPhotoInput").click();
+  });
+  $("btnCaptureAvatar").addEventListener("click", async () => {
+    if (state.actionLocks.has("avatar-camera")) return;
+    state.actionLocks.add("avatar-camera");
+    $("btnCaptureAvatar").disabled = true;
+    try {
+      const photo = await Camera.getPhoto({ quality: 88, allowEditing: true, resultType: CameraResultType.Uri, source: CameraSource.Camera });
+      if (!photo.webPath) throw new Error("The camera did not return a photograph.");
+      const response = await fetch(photo.webPath);
+      await uploadAvatar(imageToFile(await response.blob(), `dera-avatar-${Date.now()}.jpg`));
+    } catch (error) { showToast(error.message || "Could not open the camera.", true); }
+    finally { state.actionLocks.delete("avatar-camera"); $("btnCaptureAvatar").disabled = false; }
+  });
+  const unlockAvatarPicker = () => {
+    state.actionLocks.delete("avatar-picker");
+    $("btnChooseAvatar").disabled = state.actionLocks.has("avatar-upload");
+  };
+  $("avatarPhotoInput").addEventListener("change", async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    unlockAvatarPicker();
+    await uploadAvatar(file);
+  });
+  $("avatarPhotoInput").addEventListener("cancel", unlockAvatarPicker);
+  window.addEventListener("focus", () => {
+    if (state.actionLocks.has("avatar-picker")) setTimeout(unlockAvatarPicker, 250);
+  });
 
   $("notificationsButton").addEventListener("click", () => {
     const willOpen = $("notificationPanel").classList.contains("hidden");
@@ -1473,7 +2575,14 @@ function bindEvents() {
   $("btnEditAccount").addEventListener("click", () => {
     $("accountMenu").classList.add("hidden");
     $("accountMenuButton").setAttribute("aria-expanded", "false");
+    state.pendingAvatar = null;
+    $("avatarUploadProgress")?.classList.add("hidden");
     updateAccountUI(); openModal("modalAccount");
+  });
+  $("btnViewMyProfile").addEventListener("click", () => {
+    $("accountMenu").classList.add("hidden");
+    $("accountMenuButton").setAttribute("aria-expanded", "false");
+    void openPublicProfile(currentUid());
   });
   $("btnSignOut").addEventListener("click", () => signOut());
   $("btnSaveAccount").addEventListener("click", saveAccountDetails);
@@ -1492,11 +2601,23 @@ function bindEvents() {
   document.addEventListener("click", async (event) => {
     const actionButton = event.target.closest("[data-action]");
     if (actionButton) {
-      if (actionButton.tagName === "INPUT" && actionButton.type === "checkbox") {
-        await handleAction(actionButton);
-      } else {
-        event.preventDefault();
-        await handleAction(actionButton);
+      event.preventDefault();
+      if (actionButton.dataset.processing === "true" || actionButton.disabled) return;
+      const nativeControl = actionButton instanceof HTMLButtonElement || actionButton instanceof HTMLInputElement;
+      const wasDisabled = nativeControl ? actionButton.disabled : false;
+      actionButton.dataset.processing = "true";
+      actionButton.setAttribute("aria-busy", "true");
+      if (nativeControl) actionButton.disabled = true;
+      actionButton.classList.add("is-processing");
+      try { await handleAction(actionButton); }
+      catch (error) { showToast(error.message || "That action could not be completed.", true); }
+      finally {
+        if (actionButton.isConnected) {
+          actionButton.dataset.processing = "false";
+          actionButton.removeAttribute("aria-busy");
+          actionButton.classList.remove("is-processing");
+          if (nativeControl && !wasDisabled) actionButton.disabled = false;
+        }
       }
       return;
     }
@@ -1518,6 +2639,7 @@ function bindEvents() {
 function renderAll() {
   if (!state.currentUser) return;
   renderExplore();
+  renderSaved();
   renderRequests();
   renderHost();
   if (isAdmin()) renderAdmin();
@@ -1529,4 +2651,4 @@ bindEvents();
 restoreSession();
 setInterval(() => {
   if (state.currentUser && !document.hidden) refreshData(true);
-}, REFRESH_INTERVAL_MS);
+}, Math.max(120000, REFRESH_INTERVAL_MS * 3));
