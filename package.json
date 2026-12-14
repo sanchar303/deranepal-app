@@ -1,6 +1,6 @@
 {
   "name": "dera-nepal-mobile",
-  "version": "1.2.2",
+  "version": "1.2.5",
   "description": "Native-first rental marketplace for Nepal",
   "private": true,
   "engines": {
@@ -10,7 +10,8 @@
     "build": "vite build",
     "sync:android": "npm run build && npx cap sync android",
     "sync:ios": "npm run build && npx cap sync ios",
-    "deploy:push": "npm --prefix functions install --no-audit --no-fund && npx --yes firebase-tools deploy --only functions:deliverDeraNepalPush --project cloud-db-studio"
+    "deploy:push": "npm --prefix functions install --no-audit --no-fund && npx --yes firebase-tools deploy --only functions:deliverDeraNepalPush --project cloud-db-studio",
+    "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@capacitor/core": "^9.2.0",

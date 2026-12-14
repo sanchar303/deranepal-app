@@ -80,8 +80,8 @@ if not gradle_file.exists():
 if not gradle_file.exists():
     raise SystemExit("Could not find the generated Android app Gradle file.")
 gradle_text = gradle_file.read_text(encoding="utf-8")
-gradle_text, version_code_count = __import__("re").subn(r"versionCode\s+\d+", "versionCode 122", gradle_text, count=1)
-gradle_text, version_name_count = __import__("re").subn(r"versionName\s+['\"][^'\"]+['\"]", 'versionName "1.2.2"', gradle_text, count=1)
+gradle_text, version_code_count = __import__("re").subn(r"versionCode\s+\d+", "versionCode 125", gradle_text, count=1)
+gradle_text, version_name_count = __import__("re").subn(r"versionName\s+['\"][^'\"]+['\"]", 'versionName "1.2.5"', gradle_text, count=1)
 if version_code_count != 1 or version_name_count != 1:
     raise SystemExit("Could not set Android versionCode/versionName in the generated Gradle file.")
 gradle_file.write_text(gradle_text, encoding="utf-8")

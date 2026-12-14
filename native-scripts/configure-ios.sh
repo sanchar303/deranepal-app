@@ -25,8 +25,8 @@ info.update({
     "NSCameraUsageDescription": "Dera Nepal uses the camera when you choose to take a property or profile photograph.",
     "NSPhotoLibraryUsageDescription": "Dera Nepal uses your photo library when you choose photographs for a listing or your profile.",
     "NSLocationWhenInUseUsageDescription": "Dera Nepal uses your approximate location to find rental spaces nearby and place a listing on the map.",
-    "CFBundleShortVersionString": "1.2.2",
-    "CFBundleVersion": "122",
+    "CFBundleShortVersionString": "1.2.5",
+    "CFBundleVersion": "125",
 })
 url_types = info.setdefault("CFBundleURLTypes", [])
 if not any("deranepal" in item.get("CFBundleURLSchemes", []) for item in url_types):

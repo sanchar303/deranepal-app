@@ -9,7 +9,7 @@ import { Share } from "@capacitor/share";
 import { Keyboard } from "@capacitor/keyboard";
 import { APP_CONFIG } from "./app-config.js";
 
-/* Dera Nepal 1.2.2 — client application
+/* Dera Nepal 1.2.5 — listing actions, legacy ownership and responsiveness fixes
  * All marketplace records are stored below /dera-nepal in Firebase Realtime Database.
  * This version intentionally does not use Firebase Authentication, as requested.
  */
@@ -75,10 +75,251 @@ let liveRefreshTimer = null;
 let uploadBusy = false;
 let nativeAppListenersBound = false;
 let hapticsBound = false;
+let exploreRenderFrame = 0;
+let liveDataRenderFrame = 0;
 
 const $ = (id) => document.getElementById(id);
-const isAdmin = () => Boolean(state.currentUser && state.currentUser.role === "admin");
-const currentUid = () => state.currentUser?.uid || "";
+const isAdmin = () => Boolean(state.currentUser && (
+  state.currentUser.role === "admin" || String(state.currentUser.email || "").trim().toLowerCase() === ADMIN_EMAIL
+));
+const currentUid = () => String(state.currentUser?.uid || state.currentUser?.userId || state.currentUser?.id || state.currentUser?.accountId || "");
+
+function firstNonEmpty(...values) {
+  for (const value of values) {
+    if (value === undefined || value === null) continue;
+    const text = String(value).trim();
+    if (text) return text;
+  }
+  return "";
+}
+
+function currentIdentityTokens() {
+  const user = state.currentUser || {};
+  const email = String(user.email || "").trim().toLowerCase();
+  const tokens = [
+    user.uid, user.userId, user.id, user.accountId, user.memberId,
+    user.authUid, user.profileId, user.emailKey,
+    email, email ? emailKey(email) : ""
+  ].map((value) => String(value || "").trim().toLowerCase()).filter(Boolean);
+  return new Set(tokens);
+}
+
+function listingOwnerReferences(listing) {
+  if (!listing || typeof listing !== "object") return [];
+  const refs = [];
+  const add = (value) => {
+    if (value && typeof value === "object") {
+      add(value.uid); add(value.userId); add(value.id); add(value.accountId); add(value.memberId); add(value.email); add(value.emailKey);
+    } else if (value !== undefined && value !== null && String(value).trim()) {
+      refs.push(String(value).trim().toLowerCase());
+    }
+  };
+  [
+    listing.ownerId, listing.ownerUid, listing.ownerUserId, listing.userId, listing.userUid,
+    listing.createdByUid, listing.createdByUserId, listing.creatorUid, listing.postedById,
+    listing.postedByUid, listing.postedByUserId, listing.hostId, listing.hostUid,
+    listing.landlordId, listing.landlordUid, listing.memberId,
+    listing.user_id, listing.accountId, listing.createdById, listing.posterId,
+    listing.ownerEmail, listing.hostEmail, listing.createdByEmail, listing.postedByEmail,
+    listing.landlordEmail, listing.creatorEmail, listing.memberEmail,
+    listing.ownerEmailKey, listing.hostEmailKey, listing.emailKey,
+    listing.owner, listing.user, listing.host, listing.landlord, listing.profile, listing.createdBy, listing.postedBy
+  ].forEach(add);
+  return [...new Set(refs)];
+}
+
+function listingOwnerReference(listing) {
+  return listingOwnerReferences(listing)[0] || "";
+}
+
+function listingOwnerEmail(listing) {
+  return firstNonEmpty(
+    listing?.ownerEmail, listing?.hostEmail, listing?.createdByEmail,
+    listing?.postedByEmail, listing?.landlordEmail, listing?.creatorEmail, listing?.memberEmail,
+    listing?.owner?.email, listing?.user?.email, listing?.host?.email,
+    listing?.landlord?.email, listing?.profile?.email,
+    (typeof listing?.createdBy === "object" ? listing.createdBy.email : ""),
+    (typeof listing?.postedBy === "object" ? listing.postedBy.email : "")
+  ).toLowerCase();
+}
+
+function normalisedPhoneDigits(value) {
+  return String(value || "").replace(/[^0-9]/g, "").replace(/^977/, "").slice(-10);
+}
+
+function listingOwnerPhone(listing) {
+  const direct = firstNonEmpty(listing?.ownerPhone, listing?.hostPhone, listing?.phone, listing?.userPhone, listing?.owner?.phone, listing?.user?.phone);
+  if (direct) return normalisedPhoneDigits(direct);
+  const contact = String(listing?.hostContact || listing?.contact || "");
+  return normalisedPhoneDigits(contact.match(/(?:\+?977[\s-]*)?(9[6-8][0-9]{8})/)?.[1] || "");
+}
+
+function normalisedPersonName(value) {
+  return String(value || "").normalize("NFKC").trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\s+/g, " ");
+}
+
+function listingOwnerName(listing) {
+  const direct = firstNonEmpty(
+    listing?.ownerName, listing?.hostName, listing?.createdByName,
+    listing?.postedByName, listing?.landlordName, listing?.creatorName,
+    listing?.owner?.name, listing?.user?.name, listing?.host?.name,
+    listing?.landlord?.name, listing?.profile?.name,
+    (typeof listing?.createdBy === "object" ? listing.createdBy.name : ""),
+    (typeof listing?.postedBy === "object" ? listing.postedBy.name : "")
+  );
+  if (direct) return direct;
+  const contact = String(listing?.hostContact || listing?.contact || "");
+  return contact.split(/[·|,]/)[0].trim();
+}
+
+function phoneAndNameMatch(member, listing) {
+  const memberPhone = normalisedPhoneDigits(member?.phone);
+  const ownerPhone = listingOwnerPhone(listing);
+  const memberName = normalisedPersonName(member?.name);
+  const ownerName = normalisedPersonName(listingOwnerName(listing));
+  return Boolean(memberPhone && memberPhone.length === 10 && memberPhone === ownerPhone && memberName && ownerName && memberName === ownerName);
+}
+
+function listingBelongsToCurrentUser(listing) {
+  if (!listing || !currentUid()) return false;
+  const tokens = currentIdentityTokens();
+  const references = listingOwnerReferences(listing);
+  if (references.some((reference) => tokens.has(reference))) return true;
+
+  const email = String(state.currentUser?.email || "").trim().toLowerCase();
+  const ownerEmail = listingOwnerEmail(listing);
+  if (email && ownerEmail && email === ownerEmail) return true;
+
+  // Legacy records occasionally have no account key. Only use phone as a
+  // migration hint when the registered phone AND full display name both match.
+  return phoneAndNameMatch(state.currentUser, listing);
+}
+
+function getListingOwnerId(listing) {
+  if (listingBelongsToCurrentUser(listing)) return currentUid();
+  // Do not return a raw email address: dots are not valid Firebase RTDB key characters.
+  return listingOwnerReferences(listing).find((reference) => !reference.includes("@")) || "";
+}
+
+async function resolveListingOwnerUid(listing) {
+  if (!listing) return "";
+  if (listingBelongsToCurrentUser(listing)) return currentUid();
+  const email = listingOwnerEmail(listing) || listingOwnerReferences(listing).find((reference) => reference.includes("@")) || "";
+  if (email) {
+    try {
+      const indexedUid = await rtdbGet(`userIndex/${emailKey(email)}`);
+      if (typeof indexedUid === "string" && indexedUid) return indexedUid;
+    } catch (_) { /* Continue with legacy UID references. */ }
+  }
+  for (const reference of listingOwnerReferences(listing).filter((value) => !value.includes("@"))) {
+    try {
+      const indexedUid = await rtdbGet(`userIndex/${reference}`);
+      if (typeof indexedUid === "string" && indexedUid) return indexedUid;
+    } catch (_) { /* This reference may be a UID rather than an email key. */ }
+    try {
+      const profile = await rtdbGet(`users/${reference}`);
+      if (profile) return String(profile.uid || profile.userId || reference);
+    } catch (_) { /* Try another owner reference. */ }
+  }
+  return "";
+}
+
+function listingHasOwnerIdentity(listing) {
+  return Boolean(listingOwnerReferences(listing).length || listingOwnerEmail(listing) || listingOwnerPhone(listing));
+}
+
+function canManageListing(listing) {
+  return Boolean(isAdmin() || listingBelongsToCurrentUser(listing));
+}
+
+function listingOwnerFieldsForSave(existing, user, resolvedUid = "") {
+  if (!existing) {
+    return {
+      ownerId: currentUid(),
+      ownerEmail: String(user?.email || "").trim().toLowerCase(),
+      ownerName: String(user?.name || "").trim(),
+      ownerPhone: String(user?.phone || "").trim(),
+      hostContact: `${user?.name || "Dera member"}${user?.phone ? ` · +977 ${user.phone}` : ""}`
+    };
+  }
+  const belongsToEditor = listingBelongsToCurrentUser(existing);
+  const ownerEmail = firstNonEmpty(
+    existing.ownerEmail, existing.hostEmail, listingOwnerEmail(existing),
+    listingOwnerReferences(existing).find((reference) => reference.includes("@")),
+    belongsToEditor ? user?.email : ""
+  );
+  const ownerName = firstNonEmpty(existing.ownerName, existing.hostName, listingOwnerName(existing), belongsToEditor ? user?.name : "");
+  const ownerPhone = firstNonEmpty(existing.ownerPhone, existing.hostPhone, listingOwnerPhone(existing), belongsToEditor ? user?.phone : "");
+  const ownerId = firstNonEmpty(resolvedUid, existing.ownerId, listingOwnerReference(existing));
+  const hostContact = firstNonEmpty(
+    existing.hostContact,
+    existing.contact,
+    `${ownerName || "Dera member"}${ownerPhone ? ` · +977 ${normalisedPhoneDigits(ownerPhone)}` : ""}`
+  );
+  return { ownerId, ownerEmail, ownerName, ownerPhone, hostContact };
+}
+
+function orderListingImagesForCover(images, coverKey) {
+  const items = Array.isArray(images) ? [...images] : [];
+  if (!coverKey || !items.length) return items;
+  const index = items.findIndex((photo, photoIndex) =>
+    `existing:${photo?.id || photo?.url || photoIndex}` === coverKey
+  );
+  if (index <= 0) return items;
+  return [items[index], ...items.slice(0, index), ...items.slice(index + 1)];
+}
+
+function findListingById(listingId) {
+  const id = String(listingId || "");
+  if (!id) return null;
+  return state.listings.find((listing) => listing.id === id || listing.legacyId === id) || null;
+}
+
+function findRequestById(requestId) {
+  const id = String(requestId || "");
+  if (!id) return null;
+  return state.requests.find((request) => request.id === id || request.legacyId === id) || null;
+}
+
+function normalizeListingRecord(record, key) {
+  if (!record || typeof record !== "object") return null;
+  const normalized = { ...record };
+  normalized.id = String(firstNonEmpty(key, record.id, record.listingId));
+  if (record.id && String(record.id) !== normalized.id) normalized.legacyId = String(record.id);
+  const ownerReference = listingOwnerReference(record);
+  if (ownerReference && !record.ownerId) normalized.ownerId = ownerReference;
+  if (listingBelongsToCurrentUser(record)) normalized.ownerId = currentUid();
+  if (!normalized.status) {
+    normalized.status = record.isRented === true || record.rented === true ? "Rented" : (record.availability || record.rentalStatus || "Available");
+  }
+  if (String(normalized.status).toLowerCase() === "rented") normalized.status = "Rented";
+  else if (String(normalized.status).toLowerCase() === "available") normalized.status = "Available";
+  return normalized;
+}
+
+function normalizeRequestRecord(record, key) {
+  if (!record || typeof record !== "object") return null;
+  const id = String(firstNonEmpty(key, record.id, record.requestId));
+  const legacyId = record.id && String(record.id) !== id ? String(record.id) : record.legacyId;
+  const relatedListing = findListingById(record.listingId);
+  const ownerReference = firstNonEmpty(record.listingOwnerId, record.ownerId, record.hostId, relatedListing ? getListingOwnerId(relatedListing) : "");
+  const tokens = currentIdentityTokens();
+  const normalizedOwnerId = ownerReference && tokens.has(ownerReference.toLowerCase()) ? currentUid() : ownerReference;
+  return {
+    ...record,
+    id,
+    ...(legacyId ? { legacyId } : {}),
+    listingId: relatedListing?.id || record.listingId || "",
+    listingOwnerId: normalizedOwnerId
+  };
+}
+
+function recordsFromDatabaseMap(value, normalizer) {
+  if (!value || typeof value !== "object") return [];
+  return Object.entries(value)
+    .map(([key, record]) => normalizer(record, key))
+    .filter(Boolean);
+}
 
 function randomId(prefix) {
   const id = (window.crypto && crypto.randomUUID)
@@ -347,7 +588,7 @@ async function handleAppUrl(url) {
 }
 
 async function shareListing(listingId) {
-  const listing = state.listings.find((item) => item.id === listingId);
+  const listing = findListingById(listingId);
   if (!listing) return;
   const deepLink = `deranepal://listing/${encodeURIComponent(listing.id)}`;
   const text = `${listing.title || "Rental space"}\n${npr(listing.rent)} / month\n${listing.location || "Area not specified"}, ${listing.city || "Nepal"}\n\nOpen this space in Dera Nepal: ${deepLink}`;
@@ -392,7 +633,7 @@ async function registerNativePush() {
           platform: Capacitor.getPlatform(),
           deviceKey: registeringDeviceKey,
           updatedAt: Date.now(),
-          appVersion: "1.2.2"
+          appVersion: "1.2.5"
         });
         setSyncStatus(true, "Push enabled");
       } catch (error) {
@@ -529,7 +770,7 @@ async function openNotification(notificationId) {
   const view = ["explore", "activity", "host", "admin"].includes(item.view) ? item.view : "activity";
   navigateTo(view);
   if (item.entityType === "request" && item.entityId) {
-    const request = state.requests.find((entry) => entry.id === item.entityId);
+    const request = findRequestById(item.entityId);
     if (request) openWorkflow(request.id, request.seekerId === currentUid() ? "Seeker" : "Host");
   } else if (item.entityType === "listing" && item.entityId) {
     openListingDetails(item.entityId);
@@ -545,10 +786,22 @@ function setSyncStatus(online, label) {
 }
 
 /* -------------------- Realtime Database REST helpers -------------------- */
+async function databaseResponseError(response, operation) {
+  let detail = "";
+  try {
+    const body = await response.json();
+    detail = typeof body?.error === "string" ? body.error : (typeof body === "string" ? body : "");
+  } catch (_) { /* Firebase may return an empty or non-JSON error body. */ }
+  if (response.status === 401 || response.status === 403 || /permission denied/i.test(detail)) {
+    return new Error(`Firebase denied this ${operation}. Check the Realtime Database rules for /dera-nepal. The app cannot override database permissions. ${detail}`.trim());
+  }
+  return new Error(`${operation.charAt(0).toUpperCase()}${operation.slice(1)} failed (${response.status}). ${detail}`.trim());
+}
+
 async function rtdbGet(path = "") {
   const cleanPath = path ? `/${path}` : "";
   const response = await fetch(`${DB_ROOT}${cleanPath}.json`, { cache: "no-store" });
-  if (!response.ok) throw new Error(`Database read failed (${response.status}).`);
+  if (!response.ok) throw await databaseResponseError(response, "database read");
   return response.json();
 }
 
@@ -559,7 +812,7 @@ async function rtdbPut(path, value) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(value)
   });
-  if (!response.ok) throw new Error(`Database update failed (${response.status}).`);
+  if (!response.ok) throw await databaseResponseError(response, "database update");
   setSyncStatus(true, "Live data");
   return response.json();
 }
@@ -570,15 +823,27 @@ async function rtdbPatch(path, value) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(value)
   });
-  if (!response.ok) throw new Error(`Database update failed (${response.status}).`);
+  if (!response.ok) throw await databaseResponseError(response, "database update");
   setSyncStatus(true, "Live data");
   return response.json();
 }
 
 async function rtdbDelete(path) {
   const response = await fetch(`${DB_ROOT}/${path}.json`, { method: "DELETE" });
-  if (!response.ok) throw new Error(`Database delete failed (${response.status}).`);
+  if (!response.ok) throw await databaseResponseError(response, "database delete");
   setSyncStatus(true, "Live data");
+}
+
+async function rtdbPatchRoot(updates) {
+  if (!updates || typeof updates !== "object" || !Object.keys(updates).length) return null;
+  const response = await fetch(`${DB_ROOT}.json`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(updates)
+  });
+  if (!response.ok) throw await databaseResponseError(response, "database update");
+  setSyncStatus(true, "Live data");
+  return response.json();
 }
 
 /* -------------------- Realtime Database streams -------------------- */
@@ -604,35 +869,121 @@ function rtdbListen(path, onChange, onError = () => {}) {
   return () => source.close();
 }
 
+function decodeStreamPath(path) {
+  return String(path || "/").split("/").filter(Boolean).map((part) => {
+    try { return decodeURIComponent(part); } catch (_) { return part; }
+  });
+}
+
+function setNestedValue(target, parts, value) {
+  if (!parts.length) return value;
+  let cursor = target;
+  for (let index = 0; index < parts.length - 1; index += 1) {
+    const part = parts[index];
+    if (!cursor[part] || typeof cursor[part] !== "object") cursor[part] = {};
+    cursor = cursor[part];
+  }
+  const last = parts[parts.length - 1];
+  if (value === null) delete cursor[last];
+  else if (value && typeof value === "object" && !Array.isArray(value) && cursor[last] && typeof cursor[last] === "object") {
+    cursor[last] = { ...cursor[last], ...value };
+  } else cursor[last] = value;
+  return target;
+}
+
+function mergeCollectionStream(current, eventType, data, path, normalizer) {
+  const records = new Map((current || []).filter(Boolean).map((record) => [String(record.id), record]));
+  const parts = decodeStreamPath(path);
+  const applyOne = (key, incoming, isPatch = false, nestedParts = []) => {
+    if (!key) return;
+    if (incoming === null && nestedParts.length === 0) {
+      records.delete(String(key));
+      return;
+    }
+    const oldRecord = records.get(String(key)) || {};
+    let next;
+    if (!nestedParts.length) {
+      next = isPatch ? { ...oldRecord, ...(incoming || {}) } : incoming;
+    } else {
+      next = { ...oldRecord };
+      setNestedValue(next, nestedParts, incoming);
+    }
+    const normalized = normalizer(next, key);
+    if (normalized) records.set(String(key), normalized);
+    else records.delete(String(key));
+  };
+
+  if (!parts.length) {
+    if (eventType === "put") {
+      records.clear();
+      Object.entries(data || {}).forEach(([key, value]) => applyOne(key, value, false));
+    } else if (data && typeof data === "object") {
+      Object.entries(data).forEach(([key, value]) => applyOne(key, value, true));
+    }
+  } else {
+    applyOne(parts[0], data, eventType === "patch" || parts.length > 1, parts.slice(1));
+  }
+  return [...records.values()].sort((a, b) => (Number(b.updatedAt || b.createdAt) || 0) - (Number(a.updatedAt || a.createdAt) || 0));
+}
+
+function scheduleLiveDataRender() {
+  if (liveDataRenderFrame) return;
+  liveDataRenderFrame = requestAnimationFrame(() => {
+    liveDataRenderFrame = 0;
+    renderAll();
+  });
+}
+
+function renderListingDataChanges() { scheduleLiveDataRender(); }
+function renderRequestDataChanges() { scheduleLiveDataRender(); }
+
 function stopLiveSync() {
   state.liveListeners.forEach((unsubscribe) => { try { unsubscribe(); } catch (_) {} });
   state.liveListeners = [];
   if (state.activeMessageUnsubscribe) state.activeMessageUnsubscribe();
   state.activeMessageUnsubscribe = null;
+  if (liveRefreshTimer) clearTimeout(liveRefreshTimer);
+  liveRefreshTimer = null;
 }
 
 function startLiveSync() {
   stopLiveSync();
   if (!currentUid() || typeof EventSource === "undefined") return;
-  const refresh = () => {
-    clearTimeout(liveRefreshTimer);
-    liveRefreshTimer = setTimeout(() => refreshData(true), 220);
-  };
-  state.liveListeners.push(rtdbListen("listings", refresh, () => {}));
-  state.liveListeners.push(rtdbListen("requests", refresh, () => {}));
+  state.liveListeners.push(rtdbListen("listings", (type, data, path) => {
+    state.listings = mergeCollectionStream(state.listings, type, data, path, normalizeListingRecord);
+    renderListingDataChanges();
+  }, () => {}));
+  state.liveListeners.push(rtdbListen("requests", (type, data, path) => {
+    state.requests = mergeCollectionStream(state.requests, type, data, path, normalizeRequestRecord);
+    renderRequestDataChanges();
+  }, () => {}));
   state.liveListeners.push(rtdbListen(`notifications/${currentUid()}`, () => loadNotifications(), () => {}));
-  state.liveListeners.push(rtdbListen(`favorites/${currentUid()}`, (_type, data) => {
-    state.favorites = Object.keys(data || {}).filter((key) => Boolean(data[key]));
+  state.liveListeners.push(rtdbListen(`favorites/${currentUid()}`, (type, data, path) => {
+    const favorites = new Set(state.favorites);
+    const parts = decodeStreamPath(path);
+    if (!parts.length && type === "put") {
+      favorites.clear();
+      Object.entries(data || {}).forEach(([key, value]) => { if (value) favorites.add(key); });
+    } else if (!parts.length && data && typeof data === "object") {
+      Object.entries(data).forEach(([key, value]) => { if (value) favorites.add(key); else favorites.delete(key); });
+    } else if (parts.length) {
+      if (data) favorites.add(parts[0]); else favorites.delete(parts[0]);
+    }
+    state.favorites = [...favorites];
     if (state.activeView === "saved") renderSaved();
     if (state.activeView === "explore") renderExplore();
   }, () => {}));
-  state.liveListeners.push(rtdbListen(`users/${currentUid()}`, async (_type, profile) => {
+  state.liveListeners.push(rtdbListen(`users/${currentUid()}`, async (type, profile, path) => {
     if (!profile) return;
-    if (profile.status === "disabled") {
+    const parts = decodeStreamPath(path);
+    const nextProfile = !parts.length
+      ? (type === "patch" ? { ...state.currentUser, ...profile } : profile)
+      : setNestedValue({ ...state.currentUser }, parts, profile);
+    if (nextProfile.status === "disabled") {
       await signOut("This account is no longer active.");
       return;
     }
-    state.currentUser = profile;
+    state.currentUser = { ...nextProfile, uid: nextProfile.uid || nextProfile.userId || currentUid() };
     updateAccountUI();
   }, () => {}));
 }
@@ -886,7 +1237,7 @@ async function signIn(formData) {
     await rtdbPut("meta/adminUserId", uid);
     await rtdbPut("meta/adminEmail", ADMIN_EMAIL);
   }
-  return profile;
+  return { ...profile, uid };
 }
 
 async function handleAuthSubmit(event) {
@@ -932,7 +1283,8 @@ async function restoreSession() {
     return;
   }
   try {
-    const profile = await rtdbGet(`users/${uid}`);
+    const loadedProfile = await rtdbGet(`users/${uid}`);
+    const profile = loadedProfile ? { ...loadedProfile, uid } : null;
     if (!profile || profile.status === "disabled") {
       await signOut("Your saved session is no longer active. Please sign in again.");
       return;
@@ -968,12 +1320,14 @@ async function refreshData(silent = true) {
     if (isAdmin()) requests.push(rtdbGet("users"), rtdbGet("reports"));
     const result = await Promise.all(requests);
 
-    state.listings = Object.values(result[0] || {}).filter(Boolean).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-    state.requests = Object.values(result[1] || {}).filter(Boolean).sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+    state.listings = recordsFromDatabaseMap(result[0], normalizeListingRecord)
+      .sort((a, b) => (Number(b.updatedAt || b.createdAt) || 0) - (Number(a.updatedAt || a.createdAt) || 0));
+    state.requests = recordsFromDatabaseMap(result[1], normalizeRequestRecord)
+      .sort((a, b) => (Number(b.updatedAt || b.createdAt) || 0) - (Number(a.updatedAt || a.createdAt) || 0));
     state.favorites = Object.keys(result[2] || {}).filter((key) => Boolean(result[2][key]));
-    if (isAdmin()) state.users = Object.values(result[3] || {}).filter(Boolean).map((user) => ({
+    if (isAdmin()) state.users = recordsFromDatabaseMap(result[3], (user, key) => ({
       ...user,
-      uid: user.uid || user.userId || "",
+      uid: user.uid || user.userId || key,
       role: user.role || "member",
       status: user.status || "active",
       emailKey: user.emailKey || (user.email ? emailKey(user.email) : "")
@@ -981,7 +1335,8 @@ async function refreshData(silent = true) {
     if (isAdmin()) state.reports = Object.values(result[4] || {}).filter(Boolean).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 
     // Recheck member state periodically so an administrator can disable access.
-    const latestProfile = await rtdbGet(`users/${currentUid()}`);
+    const latestProfileRecord = await rtdbGet(`users/${currentUid()}`);
+    const latestProfile = latestProfileRecord ? { ...latestProfileRecord, uid: currentUid() } : null;
     if (!latestProfile || latestProfile.status === "disabled") {
       await signOut("This account is no longer active.");
       return;
@@ -1079,7 +1434,7 @@ function setAdminTab(tab) {
   state.adminTab = tab;
   document.querySelectorAll(".admin-tab").forEach((button) => button.classList.toggle("active", button.dataset.adminTab === tab));
   document.querySelectorAll(".admin-pane").forEach((pane) => pane.classList.toggle("hidden", pane.id !== `adminPane${tab.charAt(0).toUpperCase()}${tab.slice(1)}`));
-  if (tab === "database") updateDatabaseSummary();
+  renderAdminTabContent(tab);
 }
 
 /* -------------------- Listing cards and explore filters -------------------- */
@@ -1098,15 +1453,14 @@ function getRequestStatusClass(status) {
 }
 
 function listingCardHtml(item, context = "explore") {
-  const userOwns = item.ownerId === currentUid();
-  const canManage = isAdmin() || userOwns;
+  const canManage = canManageListing(item);
   const type = item.type || "Rental space";
   const status = item.status || "Available";
   const images = listingImages(item);
   const cover = images[0];
   const favorite = state.favorites.includes(item.id);
   const distance = listingDistance(item);
-  const actions = [`<button class="button button-primary button-small" data-action="view-listing" data-id="${escapeHtml(item.id)}">View details <span aria-hidden="true">→</span></button>`];
+  const actions = [`<button type="button" class="button button-primary button-small" data-action="view-listing" data-id="${escapeHtml(item.id)}">View details <span aria-hidden="true">→</span></button>`];
   if (canManage) {
     actions.push(`<button class="button button-outline button-small" data-action="edit-listing" data-id="${escapeHtml(item.id)}">Edit</button>`);
     actions.push(`<button class="button button-outline button-small" data-action="toggle-listing" data-id="${escapeHtml(item.id)}">${status === "Available" ? "Mark rented" : "Mark available"}</button>`);
@@ -1119,21 +1473,31 @@ function listingCardHtml(item, context = "explore") {
     : `<div class="listing-photo-placeholder"><span>⌂</span><small>Photographs coming soon</small></div>`;
   return `
     <article class="listing-card">
-      <div class="listing-photo-frame" data-action="view-listing" data-id="${escapeHtml(item.id)}">
+      <button type="button" class="listing-photo-frame" data-action="view-listing" data-id="${escapeHtml(item.id)}" aria-label="View details for ${escapeHtml(item.title || "this space")}">
         ${photoMarkup}
         <span class="listing-photo-count">${images.length ? `${images.length} photo${images.length === 1 ? "" : "s"}` : "No photos"}</span>
-      </div>
+      </button>
       <div class="listing-card-top"><span class="listing-kind">${escapeHtml(type)}</span><span class="status-pill ${getStatusClass(status)}">${escapeHtml(status === "Available" ? "Available" : statusLabel)}</span></div>
-      <div class="listing-title-row"><h3>${escapeHtml(item.title || "Untitled space")}</h3><button class="favorite-button ${favorite ? "is-saved" : ""}" type="button" aria-label="${favorite ? "Remove from saved" : "Save property"}" data-action="toggle-favorite" data-id="${escapeHtml(item.id)}">${favorite ? "♥" : "♡"}</button></div>
+      <div class="listing-title-row"><h3><button type="button" class="listing-title-button" data-action="view-listing" data-id="${escapeHtml(item.id)}">${escapeHtml(item.title || "Untitled space")}</button></h3><button class="favorite-button ${favorite ? "is-saved" : ""}" type="button" aria-label="${favorite ? "Remove from saved" : "Save property"}" data-action="toggle-favorite" data-id="${escapeHtml(item.id)}">${favorite ? "♥" : "♡"}</button></div>
       <p class="listing-location"><span class="location-mark">⌖</span>${escapeHtml(item.location || "Area not specified")}, ${escapeHtml(item.city || "Nepal")}${distance !== null ? `<span class="listing-distance">${formatDistance(distance)}</span>` : ""}</p>
       <div class="listing-facts">${facts.map((fact) => `<span class="listing-fact">${escapeHtml(fact)}</span>`).join("") || `<span class="listing-fact">Details available on request</span>`}</div>
-      <div class="listing-price-row"><div class="listing-price">${npr(item.rent)}<small>/ month</small></div><button class="listing-owner profile-link" type="button" data-action="open-profile" data-id="${escapeHtml(item.ownerId || "")}">${escapeHtml(item.ownerName || "Dera member")}</button></div>
+      <div class="listing-price-row"><div class="listing-price">${npr(item.rent)}<small>/ month</small></div>${listingHasOwnerIdentity(item) ? `<button class="listing-owner profile-link" type="button" data-action="open-listing-owner" data-id="${escapeHtml(item.id)}">${escapeHtml(item.ownerName || "Dera member")}</button>` : `<span class="listing-owner">${escapeHtml(item.ownerName || "Dera member")}</span>`}</div>
       <div class="listing-actions ${canManage ? "listing-actions-manage" : ""}">${actions.join("")}</div>
     </article>`;
 }
 
-function emptyStateHtml(title, message, buttonText = "", action = "", icon = "⌂") {
-  return `<div class="empty-state"><div class="empty-illustration" aria-hidden="true"><span class="empty-illustration-halo"></span><span class="empty-mark">${escapeHtml(icon)}</span></div><div class="empty-state-copy"><h3>${escapeHtml(title)}</h3><p>${escapeHtml(message)}</p></div>${buttonText ? `<button class="button button-primary button-small" data-action="${escapeHtml(action)}">${escapeHtml(buttonText)} <span aria-hidden="true">→</span></button>` : ""}</div>`;
+function emptyStateHtml(title, message, buttonText = "", action = "", icon = "⌂", buttonId = "") {
+  const idAttribute = buttonId ? ` id="${escapeHtml(buttonId)}"` : "";
+  const actionAttribute = action ? ` data-action="${escapeHtml(action)}"` : "";
+  return `<div class="empty-state"><div class="empty-illustration" aria-hidden="true"><span class="empty-illustration-halo"></span><span class="empty-mark">${escapeHtml(icon)}</span></div><div class="empty-state-copy"><h3>${escapeHtml(title)}</h3><p>${escapeHtml(message)}</p></div>${buttonText ? `<button type="button"${idAttribute}${actionAttribute} class="button button-primary button-small">${escapeHtml(buttonText)} <span aria-hidden="true">→</span></button>` : ""}</div>`;
+}
+
+function scheduleExploreRender() {
+  if (exploreRenderFrame) cancelAnimationFrame(exploreRenderFrame);
+  exploreRenderFrame = requestAnimationFrame(() => {
+    exploreRenderFrame = 0;
+    renderExplore();
+  });
 }
 
 function renderExplore() {
@@ -1147,7 +1511,7 @@ function renderExplore() {
   const city = $("cityFilter").value;
   const maxBudget = Number($("budgetFilter").value);
   state.nearbyRadius = Number($("nearbyRadius")?.value || state.nearbyRadius || 10);
-  let filtered = state.listings.filter((item) => {
+  let filtered = state.listings.map((item) => ({ item, distance: state.nearbyPosition ? listingDistance(item) : null })).filter(({ item, distance }) => {
     if (state.activeType !== "ALL" && item.type !== state.activeType) return false;
     if (city !== "ALL" && String(item.city || "").toLowerCase() !== city.toLowerCase()) return false;
     if (Number(item.rent || 0) > maxBudget) return false;
@@ -1155,13 +1519,11 @@ function renderExplore() {
       const searchable = `${item.title || ""} ${item.location || ""} ${item.city || ""} ${item.type || ""} ${item.preferredTenant || ""} ${item.description || ""} ${item.amenities || ""}`.toLowerCase();
       if (!searchable.includes(query)) return false;
     }
-    if (state.nearbyPosition) {
-      const distance = listingDistance(item);
-      if (distance === null || distance > state.nearbyRadius) return false;
-    }
+    if (state.nearbyPosition && (distance === null || distance > state.nearbyRadius)) return false;
     return true;
   });
-  if (state.nearbyPosition) filtered.sort((a, b) => (listingDistance(a) ?? Infinity) - (listingDistance(b) ?? Infinity));
+  if (state.nearbyPosition) filtered.sort((a, b) => (a.distance ?? Infinity) - (b.distance ?? Infinity));
+  filtered = filtered.map(({ item }) => item);
   $("listingCountTitle").textContent = state.nearbyPosition ? `Spaces within ${state.nearbyRadius} km` : (filtered.length ? "Spaces worth a look" : "No matching spaces");
   $("listingCount").textContent = `${filtered.length} ${filtered.length === 1 ? "result" : "results"}`;
   $("listingsContainer").innerHTML = filtered.length
@@ -1261,10 +1623,21 @@ function clearFilters() {
 
 /* -------------------- Listing details and application requests -------------------- */
 function openListingDetails(listingId) {
-  const item = state.listings.find((listing) => listing.id === listingId);
-  if (!item) return;
-  const isOwner = item.ownerId === currentUid();
-  const canApply = item.status === "Available" && !isOwner;
+  const item = findListingById(listingId);
+  if (!item) {
+    showToast("This space is no longer available. Please refresh and try again.", true);
+    return;
+  }
+  const canManage = canManageListing(item);
+  const canApply = String(item.status || "Available").toLowerCase() === "available" && !canManage;
+  const embeddedPhone = String(item.hostContact || "").match(/(?:\+977\s*)?(9[6-8]\d{8})/)?.[1] || "";
+  const ownerPhone = normalisePhone(item.ownerPhone || item.phone || embeddedPhone);
+  const contactButtons = !canManage && phoneIsNepali(ownerPhone)
+    ? `<button class="button button-outline button-small" data-action="call-host" data-phone="${escapeHtml(ownerPhone)}">Call host</button><button class="button button-outline button-small" data-action="whatsapp-host" data-phone="${escapeHtml(ownerPhone)}">WhatsApp</button>`
+    : "";
+  const manageButtons = canManage
+    ? `<button class="button button-outline button-small" data-action="edit-listing" data-id="${escapeHtml(item.id)}">Edit listing</button><button class="button button-outline button-small" data-action="toggle-listing" data-id="${escapeHtml(item.id)}">${String(item.status).toLowerCase() === "available" ? "Mark rented" : "Mark available"}</button><button class="button button-danger button-small" data-action="delete-listing" data-id="${escapeHtml(item.id)}">Remove listing</button>`
+    : "";
   const questionFields = (item.questions || []).map((question, index) => `
     <label class="form-field full-span">${escapeHtml(question)} *<input name="question_${index}" required maxlength="220" placeholder="Your answer" /></label>
   `).join("");
@@ -1277,7 +1650,7 @@ function openListingDetails(listingId) {
       <p><span class="location-mark">⌖</span> ${escapeHtml(item.location || "Area not specified")}, ${escapeHtml(item.city || "Nepal")}</p>
       <div class="detail-price">${npr(item.rent)}<small>per month</small></div>
     </div>
-    <div class="detail-action-row"><button class="button button-outline button-small" data-action="share-listing" data-id="${escapeHtml(item.id)}">Share</button><button class="button button-outline button-small" data-action="toggle-favorite" data-id="${escapeHtml(item.id)}">${state.favorites.includes(item.id) ? "♥ Saved" : "♡ Save space"}</button>${item.latitude && item.longitude ? `<button class="button button-outline button-small" data-action="open-map" data-lat="${escapeHtml(item.latitude)}" data-lng="${escapeHtml(item.longitude)}">Open map</button>` : ""}${!isOwner ? `<button class="button button-outline button-small" data-action="report-listing" data-id="${escapeHtml(item.id)}">Report listing</button>` : ""}</div>
+    <div class="detail-action-row"><button type="button" class="button button-outline button-small" data-action="share-listing" data-id="${escapeHtml(item.id)}">Share</button><button type="button" class="button button-outline button-small" data-action="toggle-favorite" data-id="${escapeHtml(item.id)}">${state.favorites.includes(item.id) ? "♥ Saved" : "♡ Save space"}</button>${item.latitude && item.longitude ? `<button type="button" class="button button-outline button-small" data-action="open-map" data-lat="${escapeHtml(item.latitude)}" data-lng="${escapeHtml(item.longitude)}">Open map</button>` : ""}${!canManage ? `<button type="button" class="button button-outline button-small" data-action="report-listing" data-id="${escapeHtml(item.id)}">Report listing</button>` : ""}${contactButtons}${manageButtons}</div>
     ${listingImages(item).length ? `<div class="detail-gallery">${listingImages(item).map((photo, index) => `<button type="button" class="detail-gallery-image" data-action="open-image" data-url="${escapeHtml(photo.url)}" aria-label="View photograph ${index + 1}"><img class="detail-photo-image" src="${escapeHtml(photo.thumb || photo.url)}" alt="${escapeHtml(item.title || "Property photo")} · photo ${index + 1}" width="480" height="360" loading="lazy" decoding="async" /></button>`).join("")}</div>` : `<div class="detail-gallery-empty">The host has not added property photographs yet.</div>`}
     <div class="detail-facts">
       <div class="detail-fact"><small>Security deposit</small><strong>${npr(item.deposit || 0)}</strong></div>
@@ -1290,8 +1663,16 @@ function openListingDetails(listingId) {
       <div class="detail-fact"><small>Suitable for</small><strong>${escapeHtml(item.preferredTenant || "Not specified")}</strong></div>
     </div>
     <p class="detail-description">${escapeHtml(item.description || "The host has not added a description yet.")}</p>
-    <div class="detail-host">Listed by <button type="button" class="profile-link" data-action="open-profile" data-id="${escapeHtml(item.ownerId || "")}"><strong>${escapeHtml(item.ownerName || "Dera member")}</strong></button>${item.hostContact ? ` · ${escapeHtml(item.hostContact)}` : ""} · Added ${formatDate(item.createdAt)}</div>
+    <div class="detail-host">Listed by ${listingHasOwnerIdentity(item) ? `<button type="button" class="profile-link" data-action="open-listing-owner" data-id="${escapeHtml(item.id)}"><strong>${escapeHtml(item.ownerName || "Dera member")}</strong></button>` : `<strong>${escapeHtml(item.ownerName || "Dera member")}</strong>`}${item.hostContact ? ` · ${escapeHtml(item.hostContact)}` : ""} · Added ${formatDate(item.createdAt)}</div>
     ${canApply ? `
+      <section class="quick-message-panel" aria-labelledby="quickMessageTitle">
+        <div><h3 id="quickMessageTitle">Have a question?</h3><p>Message the host directly before arranging a visit.</p></div>
+        <form id="formQuickMessage" class="quick-message-form">
+          <label class="sr-only" for="quickHostMessage">Message to the host</label>
+          <textarea id="quickHostMessage" name="message" rows="2" maxlength="600" required placeholder="Ask about availability, facilities, house rules or anything else…"></textarea>
+          <button type="submit" class="button button-primary button-small">Message host <span aria-hidden="true">→</span></button>
+        </form>
+      </section>
       <h3 class="modal-section-title">Request a visit or apply</h3>
       <form id="formApplyRequest" class="form-stack">
         <label class="form-field">Request type *<select name="requestType" required><option value="Physical Inspection First">Arrange a property visit</option><option value="Physical Inspection + Priority Hold">Visit and request a priority hold</option><option value="Direct Rental Application">Apply directly</option></select></label>
@@ -1313,10 +1694,12 @@ function openListingDetails(listingId) {
         <label class="form-field">Message to the host<textarea name="notes" rows="3" maxlength="700" placeholder="Introduce yourself or ask anything about the space."></textarea></label>
         <button class="button button-primary" type="submit">Send rental request <span aria-hidden="true">→</span></button>
       </form>
-    ` : isOwner ? `<div class="workflow-panel"><strong>This is your listing.</strong><p class="field-hint">You can manage it from My spaces.</p></div>` : `<div class="workflow-panel"><strong>This space is not currently accepting requests.</strong><p class="field-hint">You can still view the listing details.</p></div>`}
+    ` : canManage ? `<div class="workflow-panel"><strong>This listing is under your control.</strong><p class="field-hint">Use the listing controls above to edit it, change availability or remove it.</p></div>` : `<div class="workflow-panel"><strong>This space is not currently accepting requests.</strong><p class="field-hint">You can still view, save, share or report this listing.</p></div>`}
   `;
   openModal("modalListingDetail");
 
+  const quickMessageForm = $("formQuickMessage");
+  if (quickMessageForm) quickMessageForm.addEventListener("submit", (event) => startPropertyConversation(event, item));
   const form = $("formApplyRequest");
   if (form) form.addEventListener("submit", (event) => submitRentalRequest(event, item));
 }
@@ -1324,17 +1707,23 @@ function openListingDetails(listingId) {
 async function submitRentalRequest(event, listing) {
   event.preventDefault();
   if (!state.currentUser) return;
+  const lock = `rental-request:${listing.id}`;
+  if (state.actionLocks.has(lock)) return;
+  state.actionLocks.add(lock);
   const form = event.currentTarget;
+  const submitButton = form.querySelector("button[type='submit']");
+  if (submitButton) { submitButton.disabled = true; submitButton.textContent = "Sending request…"; }
   const formData = new FormData(form);
   const answers = (listing.questions || []).map((_, index) => String(formData.get(`question_${index}`) || "").trim());
   const requestId = randomId("req");
   const now = Date.now();
+  let listingOwnerUid = "";
   const request = {
     id: requestId,
     createdAt: now,
     updatedAt: now,
     listingId: listing.id,
-    listingOwnerId: listing.ownerId || "",
+    listingOwnerId: listingOwnerUid,
     listingTitle: listing.title || "Rental space",
     seekerId: currentUid(),
     seekerName: state.currentUser.name,
@@ -1364,13 +1753,12 @@ async function submitRentalRequest(event, listing) {
     }]
   };
 
-  const submitButton = form.querySelector("button[type='submit']");
-  submitButton.disabled = true;
-  submitButton.textContent = "Sending request…";
   try {
+    listingOwnerUid = await resolveListingOwnerUid(listing).catch(() => "");
+    request.listingOwnerId = listingOwnerUid;
     await rtdbPut(`requests/${requestId}`, request);
     state.requests.unshift(request);
-    void createNotification(listing.ownerId, {
+    void createNotification(listingOwnerUid, {
       title: "New rental request",
       message: `${request.seekerName} sent a request for ${request.listingTitle}.`,
       kind: "request", view: "host", entityType: "request", entityId: requestId
@@ -1380,8 +1768,65 @@ async function submitRentalRequest(event, listing) {
     showToast("Your request has been sent to the host.");
   } catch (error) {
     showToast(error.message || "Could not send your request.", true);
-    submitButton.disabled = false;
-    submitButton.textContent = "Send rental request →";
+    if (submitButton) { submitButton.disabled = false; submitButton.textContent = "Send rental request →"; }
+  } finally {
+    state.actionLocks.delete(lock);
+  }
+}
+
+async function startPropertyConversation(event, listing) {
+  event.preventDefault();
+  if (!state.currentUser || !listing || canManageListing(listing)) return;
+  const lock = `property-message:${listing.id}`;
+  if (state.actionLocks.has(lock)) return;
+  const form = event.currentTarget;
+  const input = form.elements.message;
+  const text = String(input?.value || "").trim();
+  if (text.length < 2) { showToast("Write a short message before sending.", true); input?.focus(); return; }
+  state.actionLocks.add(lock);
+  const button = form.querySelector("button[type='submit']");
+  if (button) { button.disabled = true; button.textContent = "Sending…"; }
+  try {
+    const listingOwnerUid = await resolveListingOwnerUid(listing);
+    const requestId = randomId("req");
+    const now = Date.now();
+    const messageId = randomId("msg");
+    const message = {
+      id: messageId, requestId, sender: "Seeker", senderId: currentUid(),
+      name: state.currentUser.name, text: text.slice(0, 600), createdAt: now,
+      readBy: { [currentUid()]: true }
+    };
+    const request = {
+      id: requestId, createdAt: now, updatedAt: now,
+      listingId: listing.id, listingOwnerId: listingOwnerUid,
+      listingTitle: listing.title || "Rental space", seekerId: currentUid(),
+      seekerName: state.currentUser.name, seekerEmail: state.currentUser.email,
+      seekerPhone: state.currentUser.phone, requestType: "Property question",
+      occupants: "", occupation: "", moveInDate: "", duration: "",
+      vehicle: "", inspectionSlot: "", answers: [], notes: "",
+      status: "Message sent", checklist: [], messages: [message],
+      lastMessage: text.slice(0, 120), lastMessageAt: now, lastMessageBy: currentUid()
+    };
+    await rtdbPatchRoot({
+      [`requests/${requestId}`]: request,
+      [`messages/${requestId}/${messageId}`]: message
+    });
+    state.messagesByRequest[requestId] = { [messageId]: message };
+    state.requests.unshift(request);
+    void createNotification(listingOwnerUid, {
+      title: "New property message",
+      message: `${request.seekerName} sent you a message about ${request.listingTitle}.`,
+      kind: "message", view: "host", entityType: "request", entityId: requestId
+    });
+    closeModal("modalListingDetail");
+    renderAll();
+    openWorkflow(requestId, "Seeker");
+    showToast("Your message has been sent to the host.");
+  } catch (error) {
+    showToast(error.message || "Could not send your message. Please try again.", true);
+  } finally {
+    state.actionLocks.delete(lock);
+    if (button?.isConnected) { button.disabled = false; button.textContent = "Message host →"; }
   }
 }
 
@@ -1389,7 +1834,7 @@ async function submitRentalRequest(event, listing) {
 function requestCardHtml(request, actorRole) {
   const completed = (request.checklist || []).filter((item) => item.done).length;
   const total = (request.checklist || []).length;
-  const owner = state.listings.find((listing) => listing.id === request.listingId);
+  const owner = findListingById(request.listingId);
   const dateText = request.createdAt ? formatDate(request.createdAt) : "Date not available";
   return `
     <article class="request-card">
@@ -1424,7 +1869,7 @@ function renderHost() {
     $("hostIncomingContainer").innerHTML = loadErrorState();
     return;
   }
-  const mine = state.listings.filter((listing) => listing.ownerId === currentUid());
+  const mine = state.listings.filter((listing) => listingBelongsToCurrentUser(listing));
   const mineIds = new Set(mine.map((listing) => listing.id));
   const incoming = state.requests.filter((request) => request.listingOwnerId === currentUid() || mineIds.has(request.listingId));
   const available = mine.filter((listing) => listing.status === "Available").length;
@@ -1436,7 +1881,20 @@ function renderHost() {
     <div class="host-summary-card"><span>New enquiries</span><strong>${incoming.length}</strong></div>`;
   $("hostListingsContainer").innerHTML = mine.length
     ? mine.map((listing) => listingCardHtml(listing, "host")).join("")
-    : emptyStateHtml("You have not listed a space", "Create a listing to let people around Nepal know about a room, flatmate spot, flat or home you have available.", "List your first space", "new-listing");
+    : emptyStateHtml("You have not listed a space", "Create a listing to let people around Nepal know about a room, flatmate spot, flat or home you have available.", "List your first space", "new-listing", "⌂", "btnCreateFirstListing");
+  const firstSpaceButton = $("btnCreateFirstListing");
+  if (firstSpaceButton && firstSpaceButton.dataset.directBound !== "true") {
+    firstSpaceButton.dataset.directBound = "true";
+    firstSpaceButton.addEventListener("click", async (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (firstSpaceButton.disabled || state.actionLocks.has("listing-form-open")) return;
+      firstSpaceButton.disabled = true;
+      try { await openListingForm(); }
+      catch (error) { showToast(error.message || "Could not open the listing form.", true); }
+      finally { if (firstSpaceButton.isConnected) firstSpaceButton.disabled = false; }
+    });
+  }
   $("hostIncomingContainer").innerHTML = incoming.length
     ? incoming.map((request) => requestCardHtml(request, "Host")).join("")
     : emptyStateHtml("No enquiries yet", "When someone requests a visit or applies for one of your spaces, the details will appear here.");
@@ -1571,11 +2029,17 @@ async function uploadPendingListingPhotos() {
       const pendingIndex = state.pendingPhotos.findIndex((candidate) => candidate.id === item.id);
       if (pendingIndex >= 0) state.pendingPhotos.splice(pendingIndex, 1);
       if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
-      if (item.id === selectedCoverId) state.editingImages.unshift(result);
-      else state.editingImages.push(result);
+      if (item.id === selectedCoverId) {
+        state.editingImages.unshift(result);
+        state.coverPhotoKey = `existing:${result.id || result.url || 0}`;
+      } else {
+        state.editingImages.push(result);
+        if (!state.coverPhotoKey && state.editingImages[0]) {
+          state.coverPhotoKey = `existing:${state.editingImages[0].id || state.editingImages[0].url || 0}`;
+        }
+      }
       completedBytes += file.size;
       setUploadProgress((completedBytes / totalBytes) * 100, "Uploading property photographs", `${index + 1} of ${prepared.length} photographs uploaded`);
-      state.coverPhotoKey = state.editingImages[0] ? `existing:${state.editingImages[0].id || state.editingImages[0].url || 0}` : "";
       renderListingPhotoPreview();
     }
     setUploadProgress(100, "Upload complete", "Your photographs are ready to be saved with this listing.");
@@ -1642,21 +2106,29 @@ async function openListingForm(listingId = null) {
     form.reset();
     state.pendingPhotos.forEach((photo) => photo.previewUrl && URL.revokeObjectURL(photo.previewUrl));
     state.pendingPhotos = [];
-    const listing = listingId ? state.listings.find((item) => item.id === listingId) : null;
-    if (listing && !(isAdmin() || listing.ownerId === currentUid())) {
+    const listing = listingId ? findListingById(listingId) : null;
+    if (listingId && !listing) {
+      showToast("This listing is no longer available. Refresh your spaces and try again.", true);
+      return;
+    }
+    if (listing && !canManageListing(listing)) {
       showToast("You do not have permission to edit this listing.", true);
       return;
     }
+    editingListingId = listing?.id || null;
 
     state.editingImages = listing ? listingImages(listing).map((photo) => ({ ...photo })) : [];
     if (listing) {
       try {
-        const privateDeleteLinks = await rtdbGet(`imageDeleteLinks/${listing.ownerId || currentUid()}/${listing.id}`);
-        state.editingImages = state.editingImages.map((photo, index) => ({
-          ...photo,
-          // Old listings may still have this field on the listing record; migrate it on next save.
-          deleteUrl: privateDeleteLinks?.[imageDeleteKey(photo, index)] || photo.deleteUrl || ""
-        }));
+        const imageOwnerUid = await resolveListingOwnerUid(listing).catch(() => "");
+        if (imageOwnerUid) {
+          const privateDeleteLinks = await rtdbGet(`imageDeleteLinks/${imageOwnerUid}/${listing.id}`);
+          state.editingImages = state.editingImages.map((photo, index) => ({
+            ...photo,
+            // Deletion URLs stay in the owner's private record, never on the public listing.
+            deleteUrl: privateDeleteLinks?.[imageDeleteKey(photo, index)] || photo.deleteUrl || ""
+          }));
+        }
       } catch (error) {
         console.warn("Could not load ImgBB deletion links for this listing:", error);
       }
@@ -1695,60 +2167,73 @@ async function submitListingForm(event) {
   if (!state.currentUser) return;
   const form = event.currentTarget;
   const fd = new FormData(form);
-  const existing = editingListingId ? state.listings.find((item) => item.id === editingListingId) : null;
-  const questions = String(fd.get("questions") || "").split("\n").map((question) => question.trim()).filter(Boolean).slice(0, 12);
-  const id = existing?.id || randomId("lst");
-  const payload = {
-    id,
-    createdAt: existing?.createdAt || Date.now(),
-    updatedAt: Date.now(),
-    ownerId: existing?.ownerId || currentUid(),
-    ownerName: existing ? (existing.ownerName || "") : state.currentUser.name,
-    ownerPhone: existing ? (existing.ownerPhone || "") : state.currentUser.phone,
-    title: String(fd.get("title") || "").trim(),
-    type: fd.get("type"),
-    city: fd.get("city"),
-    location: String(fd.get("location") || "").trim(),
-    latitude: fd.get("latitude") ? Number(fd.get("latitude")) : null,
-    longitude: fd.get("longitude") ? Number(fd.get("longitude")) : null,
-    images: state.editingImages.map(publicImageMetadata),
-    rent: Number(fd.get("rent")),
-    deposit: Number(fd.get("deposit") || 0),
-    floor: String(fd.get("floor") || "").trim() || "Not specified",
-    bathKitchen: fd.get("bathKitchen"),
-    water: fd.get("water"),
-    parking: fd.get("parking"),
-    utilities: String(fd.get("utilities") || "").trim() || "Not specified",
-    rules: String(fd.get("rules") || "").trim() || "Not specified",
-    preferredTenant: String(fd.get("preferredTenant") || "").trim() || "Not specified",
-    hostContact: existing
-      ? (existing.hostContact || `${existing.ownerName || "Dera member"}${existing.ownerPhone ? ` · +977 ${existing.ownerPhone}` : ""}`)
-      : `${state.currentUser.name} · +977 ${state.currentUser.phone}`,
-    status: existing?.status || "Available",
-    questions,
-    description: String(fd.get("description") || "").trim()
-  };
+  const existing = editingListingId ? findListingById(editingListingId) : null;
+  if (editingListingId && !existing) {
+    showToast("This listing could not be found. Close the form and refresh My spaces.", true);
+    return;
+  }
+  if (existing && !canManageListing(existing)) {
+    showToast("You do not have permission to change this listing.", true);
+    return;
+  }
 
   const button = $("listingSubmitButton");
-  if (button.dataset.processing === "true" || uploadBusy) return;
+  if (state.actionLocks.has("listing-save") || button.dataset.processing === "true" || uploadBusy) return;
+  state.actionLocks.add("listing-save");
   button.dataset.processing = "true";
   button.disabled = true;
   button.textContent = state.pendingPhotos.length ? "Uploading photos…" : "Saving…";
+
   try {
-    payload.images = (await uploadPendingListingPhotos()).map(publicImageMetadata);
+    const questions = String(fd.get("questions") || "").split("\n").map((question) => question.trim()).filter(Boolean).slice(0, 12);
+    const id = existing?.id || randomId("lst");
+    const resolvedExistingOwner = existing ? await resolveListingOwnerUid(existing).catch(() => "") : currentUid();
+    const ownerFields = listingOwnerFieldsForSave(existing, state.currentUser, resolvedExistingOwner);
+    const payload = {
+      id,
+      createdAt: existing?.createdAt || Date.now(),
+      updatedAt: Date.now(),
+      ...ownerFields,
+      title: String(fd.get("title") || "").trim(),
+      type: fd.get("type"),
+      city: fd.get("city"),
+      location: String(fd.get("location") || "").trim(),
+      latitude: fd.get("latitude") ? Number(fd.get("latitude")) : null,
+      longitude: fd.get("longitude") ? Number(fd.get("longitude")) : null,
+      images: state.editingImages.map(publicImageMetadata),
+      rent: Number(fd.get("rent")),
+      deposit: Number(fd.get("deposit") || 0),
+      floor: String(fd.get("floor") || "").trim() || "Not specified",
+      bathKitchen: fd.get("bathKitchen"),
+      water: fd.get("water"),
+      parking: fd.get("parking"),
+      utilities: String(fd.get("utilities") || "").trim() || "Not specified",
+      rules: String(fd.get("rules") || "").trim() || "Not specified",
+      preferredTenant: String(fd.get("preferredTenant") || "").trim() || "Not specified",
+      status: existing?.status || "Available",
+      questions,
+      description: String(fd.get("description") || "").trim()
+    };
+
+    const readyImages = await uploadPendingListingPhotos();
+    state.editingImages = orderListingImagesForCover(readyImages, state.coverPhotoKey);
+    payload.images = state.editingImages.map(publicImageMetadata);
     payload.updatedAt = Date.now();
     await rtdbPut(`listings/${id}`, payload);
     const deleteLinks = Object.fromEntries(state.editingImages
       .map((photo, index) => [imageDeleteKey(photo, index), photo.deleteUrl])
       .filter(([, deleteUrl]) => Boolean(deleteUrl)));
-    if (Object.keys(deleteLinks).length) {
+    const canStorePrivateImageLinks = Boolean(payload.ownerId && /^[A-Za-z0-9_-]+$/.test(payload.ownerId));
+    if (canStorePrivateImageLinks && Object.keys(deleteLinks).length) {
       await rtdbPut(`imageDeleteLinks/${payload.ownerId}/${id}`, deleteLinks);
-    } else {
+    } else if (canStorePrivateImageLinks) {
       await rtdbDelete(`imageDeleteLinks/${payload.ownerId}/${id}`).catch(() => {});
     }
-    const index = state.listings.findIndex((item) => item.id === id);
-    if (index >= 0) state.listings[index] = payload;
-    else state.listings.unshift(payload);
+
+    const index = state.listings.findIndex((item) => item.id === id || item.legacyId === id);
+    if (index >= 0) state.listings[index] = normalizeListingRecord(payload, id);
+    else state.listings.unshift(normalizeListingRecord(payload, id));
+    editingListingId = null;
     closeModal("modalNewListing");
     renderAll();
     showToast(existing ? "Listing updated." : "Your space is now listed.");
@@ -1756,6 +2241,7 @@ async function submitListingForm(event) {
     showToast(error.message || "Could not save this listing.", true);
   } finally {
     hideUploadProgress();
+    state.actionLocks.delete("listing-save");
     button.disabled = false;
     button.dataset.processing = "false";
     button.innerHTML = existing ? "Save changes →" : "Publish listing →";
@@ -1763,40 +2249,88 @@ async function submitListingForm(event) {
 }
 
 async function toggleListingStatus(listingId) {
-  const listing = state.listings.find((item) => item.id === listingId);
-  if (!listing || !(isAdmin() || listing.ownerId === currentUid())) return;
-  const nextStatus = listing.status === "Available" ? "Rented" : "Available";
+  const listing = findListingById(listingId);
+  const canonicalId = listing?.id || String(listingId || "");
+  const lock = `listing-status:${canonicalId}`;
+  if (!listing || !canManageListing(listing) || state.actionLocks.has(lock)) {
+    if (listing && !canManageListing(listing)) showToast("Only the listing owner or administrator can change this space.", true);
+    return;
+  }
+  state.actionLocks.add(lock);
+  const nextStatus = String(listing.status || "Available").toLowerCase() === "available" ? "Rented" : "Available";
   try {
-    await rtdbPatch(`listings/${listingId}`, { status: nextStatus, updatedAt: Date.now() });
+    await rtdbPatch(`listings/${canonicalId}`, { status: nextStatus, updatedAt: Date.now() });
     listing.status = nextStatus;
+    listing.updatedAt = Date.now();
     renderAll();
-    showToast(`Listing marked ${nextStatus.toLowerCase()}.`);
+    showToast(nextStatus === "Rented" ? "This space is now marked as rented." : "This space is available again.");
   } catch (error) { showToast(error.message || "Could not update listing.", true); }
+  finally { state.actionLocks.delete(lock); }
 }
 
 async function deleteListing(listingId) {
-  const listing = state.listings.find((item) => item.id === listingId);
-  if (!listing || !(isAdmin() || listing.ownerId === currentUid())) return;
-  if (!window.confirm(`Remove “${listing.title || "this listing"}” from Dera Nepal?`)) return;
+  const listing = findListingById(listingId);
+  const canonicalId = listing?.id || String(listingId || "");
+  const lock = `listing-delete:${canonicalId}`;
+  if (!listing || !canManageListing(listing) || state.actionLocks.has(lock)) {
+    if (listing && !canManageListing(listing)) showToast("Only the listing owner or administrator can remove this space.", true);
+    return;
+  }
+  if (!window.confirm(`Remove “${listing.title || "this listing"}” from Dera Nepal? This cannot be undone.`)) return;
+  state.actionLocks.add(lock);
   try {
-    await Promise.all([
-      rtdbDelete(`listings/${listingId}`),
-      rtdbDelete(`imageDeleteLinks/${listing.ownerId}/${listingId}`).catch(() => {})
-    ]);
-    state.listings = state.listings.filter((item) => item.id !== listingId);
+    const imageOwnerUid = await resolveListingOwnerUid(listing).catch(() => "");
+    await rtdbDelete(`listings/${canonicalId}`);
+    if (imageOwnerUid) await rtdbDelete(`imageDeleteLinks/${imageOwnerUid}/${canonicalId}`).catch(() => {});
+    state.listings = state.listings.filter((item) => item.id !== canonicalId);
     renderAll();
-    showToast("Listing removed.");
+    if (!$("modalListingDetail").classList.contains("hidden")) closeModal("modalListingDetail");
+    showToast("Listing removed from Dera Nepal.");
   } catch (error) { showToast(error.message || "Could not remove listing.", true); }
+  finally { state.actionLocks.delete(lock); }
 }
 
 /* -------------------- Member profiles and community safety -------------------- */
-async function openPublicProfile(uid) {
+function listingBelongsToMember(listing, member) {
+  if (!listing || !member) return false;
+  const memberTokens = new Set([
+    member.uid, member.userId, member.id, member.accountId, member.memberId,
+    member.email, member.emailKey, member.email ? emailKey(member.email) : ""
+  ].map((value) => String(value || "").trim().toLowerCase()).filter(Boolean));
+  if (listingOwnerReferences(listing).some((reference) => memberTokens.has(reference))) return true;
+  const memberEmail = String(member.email || "").trim().toLowerCase();
+  if (memberEmail && listingOwnerEmail(listing) === memberEmail) return true;
+  return phoneAndNameMatch(member, listing);
+}
+
+async function openListingOwnerProfile(listingId) {
+  const listing = findListingById(listingId);
+  if (!listing) return showToast("This property is no longer available.", true);
+  if (listingBelongsToCurrentUser(listing)) return openPublicProfile(currentUid());
+  const references = listingOwnerReferences(listing).filter((reference) => reference && !reference.includes("@"));
+  for (const reference of references) {
+    try {
+      const profile = await rtdbGet(`users/${reference}`);
+      if (profile) return openPublicProfile(profile.uid || profile.userId || reference, profile);
+    } catch (_) { /* Try the remaining legacy owner identifiers. */ }
+  }
+  const email = listingOwnerEmail(listing) || listingOwnerReferences(listing).find((reference) => reference.includes("@")) || "";
+  if (email) {
+    try {
+      const uid = await rtdbGet(`userIndex/${emailKey(email)}`);
+      if (uid) return openPublicProfile(uid);
+    } catch (_) { /* Fall through to the unavailable profile state. */ }
+  }
+  showToast("The host profile is not available for this older listing.", true);
+}
+
+async function openPublicProfile(uid, knownProfile = null) {
   if (!uid) return;
   try {
     const cached = state.users.find((member) => member.uid === uid);
-    const profile = cached || await rtdbGet(`users/${uid}`);
+    const profile = knownProfile || cached || await rtdbGet(`users/${uid}`);
     if (!profile) throw new Error("This member profile is no longer available.");
-    const spaces = state.listings.filter((listing) => listing.ownerId === uid && listing.status === "Available");
+    const spaces = state.listings.filter((listing) => listingBelongsToMember(listing, profile) && String(listing.status || "Available").toLowerCase() === "available");
     const avatar = profile.photo?.url || profile.avatarUrl || "";
     $("publicProfileTitle").textContent = profile.name || "Dera member";
     $("publicProfileBody").innerHTML = `
@@ -1813,7 +2347,7 @@ async function openPublicProfile(uid) {
 }
 
 async function reportListing(listingId) {
-  const listing = state.listings.find((item) => item.id === listingId);
+  const listing = findListingById(listingId);
   if (!listing || !currentUid()) return;
   const reason = window.prompt("Why are you reporting this listing? (e.g. misleading, duplicate, unavailable, inappropriate)");
   if (!reason || !reason.trim()) return;
@@ -1823,7 +2357,7 @@ async function reportListing(listingId) {
     type: "listing",
     entityId: listingId,
     listingTitle: listing.title || "Rental space",
-    ownerId: listing.ownerId || "",
+    ownerId: getListingOwnerId(listing),
     reporterId: currentUid(),
     reporterName: state.currentUser.name,
     reason: reason.trim().slice(0, 300),
@@ -1898,7 +2432,7 @@ async function startConversationSync(requestId) {
   try {
     const messages = await rtdbGet(`messages/${requestId}`);
     state.messagesByRequest[requestId] = messages || {};
-    const request = state.requests.find((item) => item.id === requestId);
+    const request = findRequestById(requestId);
     renderMessageThread(request, true);
     if (request) void markConversationRead(request);
   } catch (error) {
@@ -1906,7 +2440,7 @@ async function startConversationSync(requestId) {
   }
   state.activeMessageUnsubscribe = rtdbListen(`messages/${requestId}`, (_type, data) => {
     state.messagesByRequest[requestId] = data || {};
-    const request = state.requests.find((item) => item.id === requestId);
+    const request = findRequestById(requestId);
     renderMessageThread(request);
     if (request && !$("modalWorkflow").classList.contains("hidden")) void markConversationRead(request);
   }, () => {});
@@ -1914,10 +2448,11 @@ async function startConversationSync(requestId) {
 
 /* -------------------- Rental request workflow -------------------- */
 function openWorkflow(requestId, actorRole) {
-  const request = state.requests.find((item) => item.id === requestId);
-  if (!request) return;
-  const listing = state.listings.find((item) => item.id === request.listingId);
-  const hostAccess = listing?.ownerId === currentUid() || request.listingOwnerId === currentUid();
+  const request = findRequestById(requestId);
+  if (!request) { showToast("This rental request is no longer available.", true); return; }
+  requestId = request.id;
+  const listing = findListingById(request.listingId);
+  const hostAccess = (listing && canManageListing(listing)) || request.listingOwnerId === currentUid();
   const seekerAccess = request.seekerId === currentUid();
   if (!(isAdmin() || hostAccess || seekerAccess)) {
     showToast("You do not have access to this request.", true);
@@ -1936,7 +2471,8 @@ function openWorkflow(requestId, actorRole) {
   const messages = combinedMessages(request).map((message) => `
     <div class="message-bubble ${message.senderId === currentUid() ? "own" : ""}"><span class="message-meta">${escapeHtml(message.name || message.sender || "Member")} · ${formatDate(message.createdAt)}</span><span class="message-text">${escapeHtml(message.text || "")}</span></div>
   `).join("");
-  const adminActions = (role === "Host" || role === "Admin") ? `
+  const isQuestionOnly = request.requestType === "Property question";
+  const adminActions = (role === "Host" || role === "Admin") && !isQuestionOnly ? `
     <div class="workflow-actions">
       <button class="button button-soft button-small" data-action="request-status" data-id="${escapeHtml(request.id)}" data-status="Inspection Scheduled">Schedule visit</button>
       <button class="button button-outline button-small" data-action="request-status" data-id="${escapeHtml(request.id)}" data-status="Pending Verification">Request verification</button>
@@ -1963,7 +2499,7 @@ function openWorkflow(requestId, actorRole) {
       ${adminActions}
     </div>
     <div class="workflow-panel"><h3>Handover checklist</h3>${checklist || `<p class="field-hint">No checklist items yet.</p>`}
-      ${(role === "Host" || role === "Admin") ? `<div class="message-compose"><input id="newPendingInput" maxlength="120" placeholder="Add a handover item" /><button class="button button-outline" data-action="add-checklist" data-id="${escapeHtml(request.id)}">Add item</button></div>` : ""}
+      ${(role === "Host" || role === "Admin") && !isQuestionOnly ? `<div class="message-compose"><input id="newPendingInput" maxlength="120" placeholder="Add a handover item" /><button class="button button-outline" data-action="add-checklist" data-id="${escapeHtml(request.id)}">Add item</button></div>` : ""}
     </div>
     <div class="workflow-panel"><h3>Conversation</h3><div class="message-thread" id="messageThread">${messages || `<p class="field-hint">No messages yet. Send a note to start the conversation.</p>`}</div>
       <div class="message-compose"><input id="chatMsgInput" maxlength="600" placeholder="Write a message…" /><button class="button button-primary" data-action="send-message" data-id="${escapeHtml(request.id)}">Send</button></div>
@@ -1976,18 +2512,22 @@ function openWorkflow(requestId, actorRole) {
 }
 
 async function patchRequest(requestId, changes) {
-  const request = state.requests.find((item) => item.id === requestId);
-  if (!request) return;
+  const request = findRequestById(requestId);
+  if (!request) throw new Error("This rental request could not be found. Refresh and try again.");
+  const canonicalId = request.id;
   const payload = { ...changes, updatedAt: Date.now() };
-  await rtdbPatch(`requests/${requestId}`, payload);
+  await rtdbPatch(`requests/${canonicalId}`, payload);
   Object.assign(request, payload);
 }
 
 async function updateRequestStatus(requestId, status) {
-  const request = state.requests.find((item) => item.id === requestId);
+  const request = findRequestById(requestId);
   if (!request) return;
-  const listing = state.listings.find((item) => item.id === request.listingId);
-  if (!(isAdmin() || listing?.ownerId === currentUid() || request.listingOwnerId === currentUid())) return;
+  const lock = `request-status:${request.id}`;
+  if (state.actionLocks.has(lock)) return;
+  const listing = findListingById(request.listingId);
+  if (!(canManageListing(listing) || request.listingOwnerId === currentUid() || isAdmin())) return;
+  state.actionLocks.add(lock);
   const messages = [...(request.messages || []), {
     sender: isAdmin() ? "Admin" : "Host", senderId: currentUid(), name: state.currentUser.name,
     text: `Request status changed to ${status}.`, createdAt: Date.now()
@@ -2003,13 +2543,17 @@ async function updateRequestStatus(requestId, status) {
     openWorkflow(requestId, isAdmin() ? "Admin" : "Host");
     showToast(`Request updated: ${status}.`);
   } catch (error) { showToast(error.message || "Could not update request.", true); }
+  finally { state.actionLocks.delete(lock); }
 }
 
 async function approveAndRent(requestId) {
-  const request = state.requests.find((item) => item.id === requestId);
+  const request = findRequestById(requestId);
   if (!request) return;
-  const listing = state.listings.find((item) => item.id === request.listingId);
-  if (!(isAdmin() || listing?.ownerId === currentUid())) return;
+  const lock = `request-approve:${request.id}`;
+  if (state.actionLocks.has(lock)) return;
+  const listing = findListingById(request.listingId);
+  if (!(canManageListing(listing) || isAdmin())) return;
+  state.actionLocks.add(lock);
   try {
     const messages = [...(request.messages || []), {
       sender: isAdmin() ? "Admin" : "Host", senderId: currentUid(), name: state.currentUser.name,
@@ -2024,18 +2568,20 @@ async function approveAndRent(requestId) {
     if (listing) {
       await rtdbPatch(`listings/${listing.id}`, { status: "Rented", updatedAt: Date.now() });
       listing.status = "Rented";
+      listing.updatedAt = Date.now();
     }
     renderAll();
     openWorkflow(requestId, isAdmin() ? "Admin" : "Host");
     showToast("Application approved and listing marked rented.");
   } catch (error) { showToast(error.message || "Could not approve this request.", true); }
+  finally { state.actionLocks.delete(lock); }
 }
 
 async function toggleChecklist(requestId, index) {
-  const request = state.requests.find((item) => item.id === requestId);
+  const request = findRequestById(requestId);
   if (!request) return;
-  const listing = state.listings.find((item) => item.id === request.listingId);
-  if (!(isAdmin() || listing?.ownerId === currentUid() || request.listingOwnerId === currentUid())) return;
+  const listing = findListingById(request.listingId);
+  if (!(canManageListing(listing) || request.listingOwnerId === currentUid())) return;
   const checklist = [...(request.checklist || [])];
   if (!checklist[index]) return;
   checklist[index] = { ...checklist[index], done: !checklist[index].done };
@@ -2046,12 +2592,12 @@ async function toggleChecklist(requestId, index) {
 }
 
 async function addChecklistItem(requestId) {
-  const request = state.requests.find((item) => item.id === requestId);
+  const request = findRequestById(requestId);
   const input = $("newPendingInput");
   const text = input?.value.trim();
   if (!request || !text) return;
-  const listing = state.listings.find((item) => item.id === request.listingId);
-  if (!(isAdmin() || listing?.ownerId === currentUid() || request.listingOwnerId === currentUid())) return;
+  const listing = findListingById(request.listingId);
+  if (!(canManageListing(listing) || request.listingOwnerId === currentUid())) return;
   try {
     const checklist = [...(request.checklist || []), { text, done: false }];
     await patchRequest(requestId, { checklist });
@@ -2061,12 +2607,12 @@ async function addChecklistItem(requestId) {
 }
 
 async function sendWorkflowMessage(requestId) {
-  const request = state.requests.find((item) => item.id === requestId);
+  const request = findRequestById(requestId);
   const input = $("chatMsgInput");
   const button = document.querySelector(`[data-action="send-message"][data-id="${CSS.escape(requestId)}"]`);
   const text = input?.value.trim();
   if (!request || !text || state.actionLocks.has(`message:${requestId}`)) return;
-  const allowed = isAdmin() || request.seekerId === currentUid() || request.listingOwnerId === currentUid() || state.listings.some((listing) => listing.id === request.listingId && listing.ownerId === currentUid());
+  const allowed = isAdmin() || request.seekerId === currentUid() || request.listingOwnerId === currentUid() || Boolean(findListingById(request.listingId) && canManageListing(findListingById(request.listingId)));
   if (!allowed) return;
   const lock = `message:${requestId}`;
   state.actionLocks.add(lock);
@@ -2086,8 +2632,12 @@ async function sendWorkflowMessage(requestId) {
     };
     await rtdbPut(`messages/${requestId}/${messageId}`, message);
     input.value = "";
-    const recipientUid = request.seekerId === currentUid() ? request.listingOwnerId : request.seekerId;
-    await rtdbPatch(`requests/${requestId}`, { lastMessage: text.slice(0, 120), lastMessageAt: message.createdAt, lastMessageBy: currentUid(), updatedAt: message.createdAt });
+    const listing = findListingById(request.listingId);
+    const recipientUid = request.seekerId === currentUid()
+      ? (request.listingOwnerId || await resolveListingOwnerUid(listing))
+      : request.seekerId;
+    if (request.seekerId === currentUid() && recipientUid && !request.listingOwnerId) request.listingOwnerId = recipientUid;
+    await rtdbPatch(`requests/${requestId}`, { lastMessage: text.slice(0, 120), lastMessageAt: message.createdAt, lastMessageBy: currentUid(), updatedAt: message.createdAt, ...(request.listingOwnerId ? { listingOwnerId: request.listingOwnerId } : {}) });
     request.lastMessage = text.slice(0, 120);
     request.lastMessageAt = message.createdAt;
     request.updatedAt = message.createdAt;
@@ -2112,11 +2662,12 @@ async function sendWorkflowMessage(requestId) {
 
 async function deleteRequest(requestId) {
   if (!isAdmin()) return;
-  const request = state.requests.find((item) => item.id === requestId);
+  const request = findRequestById(requestId);
   if (!request || !window.confirm("Permanently delete this rental request and its conversation?")) return;
+  const canonicalId = request.id;
   try {
-    await Promise.all([rtdbDelete(`requests/${requestId}`), rtdbDelete(`messages/${requestId}`)]);
-    state.requests = state.requests.filter((item) => item.id !== requestId);
+    await Promise.all([rtdbDelete(`requests/${canonicalId}`), rtdbDelete(`messages/${canonicalId}`)]);
+    state.requests = state.requests.filter((item) => item.id !== canonicalId);
     closeModal("modalWorkflow");
     renderAll();
     showToast("Rental request deleted.");
@@ -2166,12 +2717,16 @@ async function sendAdminAnnouncement() {
 function renderAdmin() {
   if (!isAdmin()) return;
   if (state.dataLoadError && !state.initialLoadComplete) {
-    $("adminListingsContainer").innerHTML = loadErrorState();
-    $("adminRequestsContainer").innerHTML = loadErrorState();
-    $("adminUsersContainer").innerHTML = loadErrorState();
+    const activeContainer = {
+      listings: "adminListingsContainer",
+      requests: "adminRequestsContainer",
+      users: "adminUsersContainer",
+      reports: "adminReportsContainer"
+    }[state.adminTab];
+    if (activeContainer) $(activeContainer).innerHTML = loadErrorState();
     return;
   }
-  const available = state.listings.filter((listing) => listing.status === "Available").length;
+  const available = state.listings.filter((listing) => String(listing.status || "Available").toLowerCase() === "available").length;
   $("adminStatListings").textContent = state.listings.length;
   $("adminStatRequests").textContent = state.requests.length;
   $("adminStatUsers").textContent = state.users.length;
@@ -2179,16 +2734,25 @@ function renderAdmin() {
   $("adminListingsCount").textContent = state.listings.length;
   $("adminRequestsCount").textContent = state.requests.length;
   $("adminUsersCount").textContent = state.users.length;
-  $("adminListingsContainer").innerHTML = state.listings.length
-    ? state.listings.map((listing) => listingCardHtml(listing, "admin")).join("")
-    : emptyStateHtml("No listings yet", "Rental posts will appear here when members list a space.");
-  $("adminRequestsContainer").innerHTML = state.requests.length
-    ? state.requests.map((request) => requestCardHtml(request, "Admin")).join("")
-    : emptyStateHtml("No requests yet", "Rental applications and visit requests will appear here.");
-  renderAdminUsers();
-  renderAdminReports();
-  renderRecentActivity();
-  setAdminTab(state.adminTab);
+  renderAdminTabContent(state.adminTab);
+}
+
+function renderAdminTabContent(tab) {
+  if (!isAdmin() || (state.dataLoadError && !state.initialLoadComplete)) return;
+  if (tab === "overview") renderRecentActivity();
+  if (tab === "listings") {
+    $("adminListingsContainer").innerHTML = state.listings.length
+      ? state.listings.map((listing) => listingCardHtml(listing, "admin")).join("")
+      : emptyStateHtml("No listings yet", "Rental posts will appear here when members list a space.");
+  }
+  if (tab === "requests") {
+    $("adminRequestsContainer").innerHTML = state.requests.length
+      ? state.requests.map((request) => requestCardHtml(request, "Admin")).join("")
+      : emptyStateHtml("No requests yet", "Rental applications and visit requests will appear here.");
+  }
+  if (tab === "users") renderAdminUsers();
+  if (tab === "reports") renderAdminReports();
+  if (tab === "database") void updateDatabaseSummary();
 }
 
 function renderAdminUsers() {
@@ -2365,7 +2929,7 @@ async function saveAccountDetails() {
     }
     await rtdbPatch(`users/${currentUid()}`, patch);
     Object.assign(state.currentUser, patch);
-    const owned = state.listings.filter((listing) => listing.ownerId === currentUid());
+    const owned = state.listings.filter((listing) => listingBelongsToCurrentUser(listing));
     await Promise.all(owned.map((listing) => rtdbPatch(`listings/${listing.id}`, {
       ownerName: name, ownerPhone: phone, updatedAt: Date.now()
     })));
@@ -2440,6 +3004,7 @@ async function handleAction(button) {
     case "open-notification": await openNotification(id); break;
     case "toggle-favorite": await toggleFavorite(id); break;
     case "open-profile": await openPublicProfile(id); break;
+    case "open-listing-owner": await openListingOwnerProfile(id); break;
     case "report-listing": await reportListing(id); break;
     case "resolve-report": await updateReport(id, "Resolved"); break;
     case "clear-nearby": clearFilters(); break;
@@ -2449,7 +3014,20 @@ async function handleAction(button) {
     case "open-image": openImageViewer(url); break;
     case "open-map": await openExternalUrl(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${lat},${lng}`)}`); break;
     case "share-listing": await shareListing(id); break;
+    case "call-host": {
+      const phone = normalisePhone(button.dataset.phone);
+      if (phoneIsNepali(phone)) window.location.href = `tel:+977${phone}`;
+      break;
+    }
+    case "whatsapp-host": {
+      const phone = normalisePhone(button.dataset.phone);
+      if (phoneIsNepali(phone)) await openExternalUrl(`https://wa.me/977${phone}`);
+      break;
+    }
     case "send-admin-announcement": await sendAdminAnnouncement(); break;
+    default:
+      console.warn("Unknown Dera Nepal action:", action);
+      showToast("This action is not available in this build. Please update the app.", true);
   }
 }
 
@@ -2492,10 +3070,8 @@ function bindEvents() {
     document.querySelectorAll("#typeFilters .filter-chip").forEach((chip) => chip.classList.toggle("active", chip === button));
     renderExplore();
   }));
-  ["searchQuery", "cityFilter", "budgetFilter"].forEach((id) => {
-    $(id).addEventListener("input", renderExplore);
-    $(id).addEventListener("change", renderExplore);
-  });
+  $("searchQuery").addEventListener("input", scheduleExploreRender);
+  ["cityFilter", "budgetFilter"].forEach((id) => $(id).addEventListener("change", renderExplore));
   $("nearbyRadius").addEventListener("change", () => {
     state.nearbyRadius = Number($("nearbyRadius").value || 10);
     if (state.nearbyPosition) {
@@ -2505,8 +3081,8 @@ function bindEvents() {
   });
   $("btnNearMe").addEventListener("click", () => enableNearbySearch());
   $("btnClearFilters").addEventListener("click", clearFilters);
-  $("btnExploreList").addEventListener("click", () => { navigateTo("host"); openListingForm(); });
-  $("btnOpenNewListing").addEventListener("click", () => openListingForm());
+  $("btnExploreList").addEventListener("click", () => { navigateTo("host"); void openListingForm(); });
+  $("btnOpenNewListing").addEventListener("click", () => { void openListingForm(); });
   $("btnCaptureListingLocation").addEventListener("click", () => captureListingLocation());
   $("formNewListing").addEventListener("submit", submitListingForm);
   $("btnChooseListingPhotos").addEventListener("click", async () => {
@@ -2604,7 +3180,8 @@ function bindEvents() {
   }));
 
   document.addEventListener("click", async (event) => {
-    const actionButton = event.target.closest("[data-action]");
+    const origin = event.target instanceof Element ? event.target : event.target?.parentElement;
+    const actionButton = origin?.closest?.("[data-action]");
     if (actionButton) {
       event.preventDefault();
       if (actionButton.dataset.processing === "true" || actionButton.disabled) return;
@@ -2643,17 +3220,22 @@ function bindEvents() {
 
 function renderAll() {
   if (!state.currentUser) return;
-  renderExplore();
-  renderSaved();
-  renderRequests();
-  renderHost();
-  if (isAdmin()) renderAdmin();
+  switch (state.activeView) {
+    case "explore": renderExplore(); break;
+    case "saved": renderSaved(); break;
+    case "activity": renderRequests(); break;
+    case "host": renderHost(); break;
+    case "admin": if (isAdmin()) renderAdmin(); break;
+    default: renderExplore();
+  }
 }
 
 /* -------------------- Start -------------------- */
 $("yearNow").textContent = new Date().getFullYear();
 bindEvents();
 restoreSession();
-setInterval(() => {
-  if (state.currentUser && !document.hidden) refreshData(true);
-}, Math.max(120000, REFRESH_INTERVAL_MS * 3));
+if (typeof EventSource === "undefined") {
+  setInterval(() => {
+    if (state.currentUser && !document.hidden) refreshData(true);
+  }, Math.max(180000, REFRESH_INTERVAL_MS * 4));
+}

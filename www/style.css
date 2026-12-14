@@ -1527,3 +1527,29 @@ picture {
   display: grid;
   place-items: center;
 }
+
+
+/* v1.2.4 interaction reliability and direct host contact */
+.empty-state { position: relative; isolation: isolate; }
+.empty-state .button { position: relative; z-index: 2; pointer-events: auto; touch-action: manipulation; }
+.empty-state::before, .empty-state::after { pointer-events: none; }
+.listing-photo-frame { appearance: none; padding: 0; color: inherit; font: inherit; touch-action: manipulation; }
+.listing-title-button { appearance: none; display: inline; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; line-height: inherit; text-align: left; cursor: pointer; }
+.listing-title-button:hover { color: var(--green); }
+.listing-title-button:focus-visible { border-radius: 4px; outline: 3px solid rgba(47, 92, 80, .24); outline-offset: 3px; }
+.listing-actions .button, .detail-action-row .button, [data-action] { touch-action: manipulation; }
+.quick-message-panel { display: grid; gap: 10px; margin: 18px 0; padding: 15px; border: 1px solid #e4ebe4; border-radius: 13px; background: linear-gradient(145deg, #fbfdfb, #f4f8f4); }
+.quick-message-panel h3 { margin: 0; color: var(--ink); font: 800 14px/1.3 var(--display); }
+.quick-message-panel p { margin: 4px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.quick-message-form { display: grid; gap: 9px; }
+.quick-message-form textarea { width: 100%; min-height: 66px; max-height: 150px; resize: vertical; padding: 11px 12px; border: 1px solid var(--line-strong); border-radius: 9px; background: #fff; color: var(--ink); font: inherit; font-size: 12px; line-height: 1.5; }
+.quick-message-form .button { justify-self: end; }
+.sr-only { position: absolute !important; width: 1px !important; height: 1px !important; padding: 0 !important; margin: -1px !important; overflow: hidden !important; clip: rect(0,0,0,0) !important; white-space: nowrap !important; border: 0 !important; }
+.is-processing { cursor: progress !important; opacity: .72; }
+@media (max-width: 520px) {
+  .quick-message-panel { padding: 13px; }
+  .quick-message-form .button { width: 100%; min-height: 42px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .empty-state .button, .listing-title-button, .listing-photo-frame { scroll-behavior: auto; transition: none !important; }
+}
